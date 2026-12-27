@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Negative and positive unit tests for check_brand_assets.py (ShaftHQ/.github#4)."""
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+import check_brand_assets as mod
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class BrandAssetsHardeningTests(unittest.TestCase):
+    def _copy_repo(self) -> tuple[tempfile.TemporaryDirectory[str], Path]:
+        td = tempfile.TemporaryDirectory()
+        dst = Path(td.name) / "repo"
+        shutil.copytree(REPO_ROOT / "profile", dst / "profile")
+        return td, dst
+
+    def _mutate(self, root: Path, rel: str, fn) -> None:
+        p = root / rel
+        p.write_text(fn(p.read_text(encoding="utf-8")), encoding="utf-8")
+
+    def test_baseline_repo_passes(self) -> None:
+        self.assertEqual(mod.check_repo(REPO_ROOT), [])
+
+    # --- P2-1: dark-mode #00335C slab bypasses ---
+    def test_dark_style_fill_outside_tile_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/shaft-lockup-dark.svg",
+            lambda s: s.replace('fill="#F8FAFC"', 'style="fill: #00335C "'),
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("#00335C" in e for e in errs), errs)
+
+    def test_dark_inherited_group_fill_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/shaft-lockup-dark.svg",
+            lambda s: s.replace(
+                '<g transform="translate(283.2,170.4) scale(0.14,-0.14)"><path fill="#F8FAFC"',
+                '<g transform="translate(283.2,170.4) scale(0.14,-0.14)" fill="#00335C"><path',
+            ),
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("#00335C" in e for e in errs), errs)
+
+    def test_dark_circle_outside_tile_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/shaft-lockup-dark.svg",
+            lambda s: s.replace(
+                '"/></g></svg>',
+                '"/><circle cx="500" cy="100" r="10" fill="#00335C"/></g></svg>',
+            ),
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("#00335C" in e for e in errs), errs)
+
+    def test_dark_tile_opacity_zero_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/shaft-lockup-dark.svg",
+            lambda s: s.replace('fill="#FFFFFF" stroke=', 'fill="#FFFFFF" opacity="0" stroke='),
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("white emblem tile" in e for e in errs), errs)
+
+    def test_dark_overflowing_emblem_path_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/shaft-lockup-dark.svg",
+            lambda s: s.replace(
+                'd="M 288 256 L 368 176 H 748 L 840 268 V 356 H 696 V 316 H 392 Z"',
+                'd="M 288 256 L 368 176 H 748 L 1200 268 V 356 H 696 V 316 H 392 Z"',
+            ),
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("overflows white emblem tile" in e for e in errs), errs)
+
+    # --- P2-2: 4/8-digit hex + CSS functional colors ---
+    def test_svg_8digit_and_rgb_and_4digit_colors_rejected(self) -> None:
+        for bad in ("#06080DFF", "#C4162AFF", "rgb(6, 8, 13)", "rgba(196, 22, 42, 0.9)", "#526378FF"):
+            with self.subTest(bad=bad):
+                td, root = self._copy_repo()
+                self._mutate(
+                    root,
+                    "profile/assets/shaft-lockup-light.svg",
+                    lambda s, b=bad: s.replace('fill="#181D27"', f'fill="{b}"'),
+                )
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(errs, f"expected rejection for {bad}")
+
+    def test_svg_style_rgb_and_shaft_526378_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/shaft-lockup-light.svg",
+            lambda s: s.replace('fill="#181D27"', 'style="fill: rgb(82, 99, 120)"'),
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("#526378" in e for e in errs), errs)
+
+    def test_readme_8digit_and_rgb_legacy_hex_rejected(self) -> None:
+        for snippet in ("#06080DFF", "rgb(6, 8, 13)", "rgba(255, 59, 77, 1)"):
+            with self.subTest(snippet=snippet):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, sn=snippet: s + f"\n<!-- {sn} -->\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(errs, f"expected rejection for {snippet}")
+
+    # --- P2-3: geometry checks ---
+    def test_groups0_path_and_circle_bbox_overflow_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/shaft-lockup-light.svg",
+            lambda s: s.replace(
+                'd="M 288 256 L 368 176 H 748 L 840 268 V 356 H 696 V 316 H 392 Z"',
+                'd="M -200 256 L 368 176 H 748 L 840 268 V 356 H 696 V 316 H 392 Z"',
+            ),
+        )
+        self.assertTrue(any("overflows canvas" in e for e in mod.check_repo(root)))
+
+        td2, root2 = self._copy_repo()
+        self.addCleanup(td2.cleanup)
+        self._mutate(
+            root2,
+            "profile/assets/shaft-lockup-light.svg",
+            lambda s: s.replace(
+                'stroke-width="18"/>',
+                'stroke-width="18"/><circle cx="-300" cy="100" r="10" fill="#005596"/>',
+            ),
+        )
+        self.assertTrue(any("overflows canvas" in e for e in mod.check_repo(root2)))
+
+    def test_negative_stroke_width_and_width_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/shaft-lockup-light.svg",
+            lambda s: s.replace('stroke-width="18"', 'stroke-width="-4"'),
+        )
+        self.assertTrue(any("negative" in e for e in mod.check_repo(root)))
+
+        td2, root2 = self._copy_repo()
+        self.addCleanup(td2.cleanup)
+        self._mutate(
+            root2,
+            "profile/assets/shaft-lockup-light.svg",
+            lambda s: s.replace('width="992"', 'width="-10"'),
+        )
+        self.assertTrue(any("negative" in e for e in mod.check_repo(root2)))
+
+    def test_sw_half_top_left_bottom_overflow_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/shaft-lockup-light.svg",
+            lambda s: s.replace('stroke-width="18"', 'stroke-width="320"'),
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("overflows canvas" in e for e in errs), errs)
+
+    def test_scale_zero_zero_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/shaft-lockup-light.svg",
+            lambda s: s.replace("scale(0.1875)", "scale(0,0)"),
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("zero scale" in e for e in errs), errs)
+
+    # --- P2-4: non-UTF-8 README ---
+    def test_non_utf8_readme_returns_error_not_crash(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        (root / "profile" / "README.md").write_bytes(b"\xff\xfe\x00bad-utf8")
+        errs = mod.check_repo(root)
+        self.assertTrue(any("invalid UTF-8" in e for e in errs), errs)
+
+    # --- P2-5: shields colorA=/colorB=/dynamic/.json ---
+    def test_shields_colorA_colorB_dynamic_json_rejected(self) -> None:
+        urls = [
+            "https://img.shields.io/badge/test-msg-005596?colorA=06080D",
+            "https://img.shields.io/badge/test-msg-005596?colorB=%23526378",
+            "https://img.shields.io/badge/dynamic/json?url=x&label=v&color=C4162AFF",
+            "https://img.shields.io/badge/test-00796B.json",
+        ]
+        for url in urls:
+            with self.subTest(url=url):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, u=url: s + f"\n![b]({u})\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("shields badge" in e for e in errs), errs)
+
+    # --- P2-6: case-insensitive URLs, /profile/assets, stale http/github.com/raw, symlinks, nested fonts ---
+    def test_case_insensitive_raw_url_non_main_ref_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/README.md",
+            lambda s: s + "\nhttps://raw.githubusercontent.com/shafthq/.github/dev/profile/assets/shaft-lockup-light.svg\n",
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("non-main ref" in e for e in errs), errs)
+
+    def test_leading_slash_profile_assets_broken_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/README.md",
+            lambda s: s + '\n<img src="/profile/assets/missing-logo.svg" alt="x">\n',
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("missing-logo.svg" in e for e in errs), errs)
+
+    def test_stale_ext_lockup_http_and_github_raw_rejected(self) -> None:
+        for url in (
+            "http://raw.githubusercontent.com/AutomatestHQ/shaft/main/shaft-lockup-light.svg",
+            "https://github.com/AutomatestHQ/shaft/raw/main/shaft-lockup-dark.svg",
+        ):
+            with self.subTest(url=url):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, u=url: s + f"\n{u}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("stale external" in e for e in errs), errs)
+
+    def test_non_svg_symlink_escape_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        outside = Path(td.name) / "secret.txt"
+        outside.write_text("secret", encoding="utf-8")
+        (root / "profile" / "assets" / "leak.txt").symlink_to(outside)
+        errs = mod.check_repo(root)
+        self.assertTrue(any("symlink" in e for e in errs), errs)
+
+    def test_valid_nested_font_reference_allowed(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/README.md",
+            lambda s: s + "\nprofile/assets/fonts/CaliberDisplay-Bold.woff2\n",
+        )
+        self.assertEqual(mod.check_repo(root), [])
+
+    # --- P3s ---
+    def test_css_quote_aware_comments_and_schemes_and_hex_and_automa_test(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/fonts/caliber-duo.css",
+            lambda s: s + "\n:root { --x: '/*'; --y: 'ftp://evil'; --z: '*/'; --c: #06080DFF; }\n",
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("forbidden" in e for e in errs), errs)
+        self.assertTrue(any("#06080D" in e for e in errs), errs)
+
+        td2, root2 = self._copy_repo()
+        self.addCleanup(td2.cleanup)
+        self._mutate(root2, "profile/assets/fonts/caliber-duo.css", lambda s: s + "\n/* AUTOMA-TEST */\n")
+        self.assertTrue(any("AUTOMA-TEST" in e for e in mod.check_repo(root2)))
+
+    def test_css_font_face_tuple_validation(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/fonts/caliber-duo.css",
+            lambda s: s.replace("font-weight: 700;", "font-weight: 600;", 1),
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("@font-face" in e for e in errs), errs)
+
+    def test_css_mono_delimiter_stack_nested_and_unbalanced_and_quoted_brace(self) -> None:
+        # Bad mono family hidden inside deeply nested @media/@supports blocks (no depth clamping)
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        nested = "@media all { " * 12 + ":root { --caliber-font-mono: 'Arial', sans-serif; }" + " }" * 12
+        self._mutate(root, "profile/assets/fonts/caliber-duo.css", lambda s: s + "\n" + nested + "\n")
+        errs = mod.check_repo(root)
+        self.assertTrue(any("--caliber-font-mono" in e for e in errs), errs)
+
+        # Unbalanced delimiter
+        td2, root2 = self._copy_repo()
+        self.addCleanup(td2.cleanup)
+        self._mutate(root2, "profile/assets/fonts/caliber-duo.css", lambda s: s + "\n:root { --a: (1]; }\n")
+        errs2 = mod.check_repo(root2)
+        self.assertTrue(any("delimiter" in e for e in errs2), errs2)
+
+        # Quoted brace followed by bad mono declaration
+        td3, root3 = self._copy_repo()
+        self.addCleanup(td3.cleanup)
+        self._mutate(
+            root3,
+            "profile/assets/fonts/caliber-duo.css",
+            lambda s: s.replace(
+                "--caliber-font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;",
+                "--x: '}'; --caliber-font-mono: 'Comic Sans', monospace;",
+            ),
+        )
+        errs3 = mod.check_repo(root3)
+        self.assertTrue(any("--caliber-font-mono" in e for e in errs3), errs3)
+
+        # Unclosed CSS comment and unclosed CSS string
+        td4, root4 = self._copy_repo()
+        self.addCleanup(td4.cleanup)
+        self._mutate(root4, "profile/assets/fonts/caliber-duo.css", lambda s: s + "\n/* unclosed")
+        self.assertTrue(any("unclosed CSS comment" in e for e in mod.check_repo(root4)))
+
+        td5, root5 = self._copy_repo()
+        self.addCleanup(td5.cleanup)
+        self._mutate(root5, "profile/assets/fonts/caliber-duo.css", lambda s: s + "\n:root { --x: 'unclosed; }\n")
+        self.assertTrue(any("unclosed CSS string" in e for e in mod.check_repo(root5)))
+
+    def test_svg_backslash_and_file_ftp_vbscript_rejected(self) -> None:
+        for attr_val in (r"fill: \75rl(x)", "file:///etc/passwd", "ftp://example.com", "vbscript:x"):
+            with self.subTest(attr_val=attr_val):
+                td, root = self._copy_repo()
+                self._mutate(
+                    root,
+                    "profile/assets/shaft-lockup-light.svg",
+                    lambda s, av=attr_val: s.replace('role="img"', f'role="img" style="{av}"'),
+                )
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(errs, f"expected rejection for {attr_val}")
+
+    def test_strict_cursor_path_parser_rejects_junk_and_bad_commas(self) -> None:
+        for bad_d in ("M 0 0; L 10 10", "M 0,,0 L 10 10", "M 0 0 L 10", "M 0 0 Z 5", "M 0 0,"):
+            with self.subTest(bad_d=bad_d):
+                with self.assertRaises(ValueError):
+                    mod._path_bbox(bad_d, mod.IDENTITY)
+
+    def test_manifest_rejects_extra_entry_and_bad_metadata(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        mp = root / "profile/assets/fonts/caliber-duo-font-manifest.json"
+        data = json.loads(mp.read_text(encoding="utf-8"))
+        data["schema"] = "wrong/v9"
+        data["version"] = "0.0.1"
+        data["fontSuiteId"] = "other"
+        extra = dict(data["fonts"][0])
+        extra["family"] = "Rogue Font"
+        data["fonts"].append(extra)
+        mp.write_text(json.dumps(data), encoding="utf-8")
+        errs = mod.check_repo(root)
+        self.assertTrue(any("schema=" in e for e in errs), errs)
+        self.assertTrue(any("version=" in e for e in errs), errs)
+        self.assertTrue(any("fontSuiteId=" in e for e in errs), errs)
+        self.assertTrue(any("non-canonical" in e for e in errs), errs)
+
+    def test_html_comment_stripped_before_title_case_and_picture_dims(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/README.md",
+            lambda s: s.replace("Chaos Hub", "<!-- Chaos Hub -->"),
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("Chaos Hub" in e for e in errs), errs)
+
+        td2, root2 = self._copy_repo()
+        self.addCleanup(td2.cleanup)
+        self._mutate(
+            root2,
+            "profile/README.md",
+            lambda s: s.replace('width="449" height="100"', 'width="449" height="200"'),
+        )
+        errs2 = mod.check_repo(root2)
+        self.assertTrue(any("ratio" in e for e in errs2), errs2)
+
+        td3, root3 = self._copy_repo()
+        self.addCleanup(td3.cleanup)
+        self._mutate(
+            root3,
+            "profile/README.md",
+            lambda s: s.replace('width="449" height="100"', 'width="0" height="100"'),
+        )
+        errs3 = mod.check_repo(root3)
+        self.assertTrue(any("positive integer" in e for e in errs3), errs3)
+
+        td4, root4 = self._copy_repo()
+        self.addCleanup(td4.cleanup)
+        self._mutate(
+            root4,
+            "profile/README.md",
+            lambda s: s.replace('width="449" height="100"', 'width="449px" height="100"'),
+        )
+        errs4 = mod.check_repo(root4)
+        self.assertTrue(any("positive integer" in e for e in errs4), errs4)
+
+
+if __name__ == "__main__":
+    unittest.main()
