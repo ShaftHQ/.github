@@ -652,7 +652,14 @@ class BrandAssetsHardeningTests(unittest.TestCase):
 
     # --- PDCA-3 RSI-SHQ-PDCA2 (8 residual Adv R2 P3 checks) ---
     def test_p3_1_dark_white_tile_multi_token_and_parse_error_rejected(self) -> None:
-        for bad_fill in ("bogus #FFFFFF", "#FFFFFF bogus", "#FFFFFF #000000", "rgb(255, 255, 255 / 1)"):
+        for bad_fill in (
+            "bogus #FFFFFF",
+            "#FFFFFF bogus",
+            "#FFFFFF #000000",
+            "rgb(255, 255, 255 / 1)",
+            "rgb(255px, 255px, 255px)",
+            "rgb (255, 255, 255)",
+        ):
             with self.subTest(bad_fill=bad_fill):
                 td, root = self._copy_repo()
                 self._mutate(
@@ -665,34 +672,45 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                 self.assertTrue(any("white emblem tile" in e for e in errs), errs)
 
     def test_p3_2_raw_url_unq_and_local_asset_prefix_segments_rejected(self) -> None:
-        snippets = [
-            "https://github.com/ShaftHQ/.github/%62lob/dev/profile/assets/shaft-lockup-light.svg",
-            "https://raw.githubusercontent.com/ShaftHQ/.github/dev%2fprofile%2fassets%2fshaft-lockup-light.svg",
-            '<img src="foo/../profile/assets/missing.svg" alt="x">',
-            '<img src="foo/assets/missing.svg" alt="x">',
+        cases = [
+            ("https://github.com/ShaftHQ/.github/%62lob/dev/profile/assets/shaft-lockup-light.svg", "non-main ref"),
+            ("https://raw.githubusercontent.com/ShaftHQ/.github/dev%2fprofile%2fassets%2fshaft-lockup-light.svg", "non-main ref"),
+            ('<img src="foo/../profile/assets/missing.svg" alt="x">', "broken or escaped"),
+            ('<img src="foo/assets/missing.svg" alt="x">', "broken or escaped"),
+            ('<img src="foo/assets%2fmissing.svg" alt="x">', "broken or escaped"),
+            ('<img src="profile%2fassets%2fmissing.svg" alt="x">', "broken or escaped"),
+            ('<img src="foo%20bar/assets/missing.svg" alt="x">', "broken or escaped"),
+            ('<img src="foo+bar/assets/missing.svg" alt="x">', "broken or escaped"),
+            ("`foo/assets/missing.svg`", "broken or escaped"),
+            ("[x](<foo/assets/missing.svg>)", "broken or escaped"),
         ]
-        for sn in snippets:
+        for sn, needle in cases:
             with self.subTest(sn=sn):
                 td, root = self._copy_repo()
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
                 td.cleanup()
-                self.assertTrue(errs, f"expected rejection for {sn}")
+                self.assertTrue(any(needle in e for e in errs), errs)
 
     def test_p3_3_picture_img_srcset_ratio_mismatch_rejected(self) -> None:
-        td, root = self._copy_repo()
-        self.addCleanup(td.cleanup)
-        self._mutate(
-            root,
-            "profile/README.md",
-            lambda s: s.replace(
-                'width="449" height="100">',
-                'srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-light.svg 2x" width="449" height="100">',
-                1,
-            ),
-        )
-        errs = mod.check_repo(root)
-        self.assertTrue(any("ratio" in e for e in errs), errs)
+        cases = [
+            'srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-light.svg 2x" width="449" height="100">',
+            'srcset="foo/../profile/assets/automatest-lockup-light.svg 2x" width="449" height="100">',
+            'srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-light.svg?v=1 2x" width="449" height="100">',
+            'srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-light.svg#x 2x" width="449" height="100">',
+            'srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-light.svg 2x" srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg 1x" width="449" height="100">',
+        ]
+        for repl in cases:
+            with self.subTest(repl=repl):
+                td, root = self._copy_repo()
+                self._mutate(
+                    root,
+                    "profile/README.md",
+                    lambda s, r=repl: s.replace('width="449" height="100">', r, 1),
+                )
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("ratio" in e for e in errs), errs)
 
     def test_p3_4_forbidden_pascal_case_html_entity_rejected(self) -> None:
         td, root = self._copy_repo()
@@ -702,14 +720,29 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         self.assertTrue(any("ChaosEngine" in e for e in errs), errs)
 
     def test_p3_5_shields_edge_cases_rejected(self) -> None:
+        import time
+
+        t0 = time.monotonic()
+        urls = mod._extract_shields_urls("https://img.shields.io/" * 5000)
+        self.assertEqual(len(urls), 1)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
         snippets = [
             "![b](https://img.shields.io/badge/a-(x(y))-00796B)",
+            r"![b](https://img.shields.io/badge/a-\(x-00796B)",
+            r"![b](https://img.shields.io/badge/a-\(x-teal)",
+            r"![b](https://img.shields.io/badge/a-\(x-blue?color=teal)",
             "![b](https://img.shields.io./badge/a-b-00796B)",
             "![b](https://img.shields.io/badge/a-b-00796B/)",
             "![b](https://img.shields.io/badge/a-b-00796B.svg/)",
             "![b](https://img.shields.io/badge/a-b-&#x9;00796B)",
             "![b](ht&#x9;tps://img.shields.io/badge/a-b-00796B)",
+            "![b](https://img.sh&#xA;ields.io/badge/a-b-00796B)",
+            "![b](https://img.sh&#xD;ields.io/badge/a-b-00796B)",
+            "![b](https://img.sh&NewLine;ields.io/badge/a-b-00796B)",
+            "![b](<https://img.sh&#xA;ields.io/badge/a-b-00796B>)",
             '<img src="https://img.shields.io/badge/a-b-blue?color=00&Tab;796B" alt="x">',
+            '<img srcset="https://img.shields.io&#x2f;badge/a-b-blue?color=00&#xA;796B 1x" alt="x">',
             "![b](https://img.shields.io/badge/a-b-teal)",
             "![b](https://img.shields.io/badge/a-b-blue?color=teal)",
             "![b](https://img.shields.io/badge/a-b-blue?logoColor=TEAL)",
@@ -738,6 +771,11 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "rgba(0 85 150, 0.5)",
             "rgb(0 85 150 0.5)",
             "rgb(0, 85 / 150, 0.5)",
+            "rgb(255px, 255px, 255px)",
+            "rgba(255, 255, 255, 1px)",
+            "hsl(0px, 0%, 100%)",
+            "rgb(100%, 255, 255)",
+            "rgb (255, 255, 255)",
         ):
             with self.subTest(bad=bad):
                 cols, errs = mod._normalize_colors_with_alpha(bad)
@@ -748,13 +786,15 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         self.assertEqual(cols_ok, [("#005596", 0.5)])
 
     def test_p3_8_nested_non_symlink_extra_svg_rejected(self) -> None:
-        td, root = self._copy_repo()
-        self.addCleanup(td.cleanup)
-        sub = root / "profile" / "assets" / "sub"
-        sub.mkdir()
-        (sub / "rogue.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>', encoding="utf-8")
-        errs = mod.check_repo(root)
-        self.assertTrue(any("sub/rogue.svg" in e for e in errs), errs)
+        for rel in ("sub/rogue.svg", "sub/.svg"):
+            with self.subTest(rel=rel):
+                td, root = self._copy_repo()
+                target = root / "profile" / "assets" / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>', encoding="utf-8")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any(rel in e for e in errs), errs)
 
 
 if __name__ == "__main__":
