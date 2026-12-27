@@ -30,11 +30,17 @@ WIDE_LOCKUPS: dict[str, tuple[str, str]] = {
     "automatest-lockup-dark.svg": ("automatest", "Automatest"),
 }
 CALIBER_FONTS_EXPECTED: tuple[str, ...] = (
+    "CaliberDisplay-Bold.woff2",
     "CaliberDisplay-SemiBold.woff2",
     "CaliberText-Medium.woff2",
     "CaliberText-Regular.woff2",
 )
-CORRUPT_OMITTED_FONTS: tuple[str, ...] = ("CaliberDisplay-Bold.woff2",)
+CALIBER_TTFS_EXPECTED: tuple[str, ...] = (
+    "CaliberDisplay-Bold.ttf",
+    "CaliberDisplay-SemiBold.ttf",
+    "CaliberText-Medium.ttf",
+    "CaliberText-Regular.ttf",
+)
 REQUIRED_TITLE_CASE: tuple[str, ...] = (
     "SHAFT Engine",
     "Automatest",
@@ -302,12 +308,8 @@ def _check_fonts(root: Path, assets: Path) -> list[str]:
     fonts_dir = assets / "fonts"
     if fonts_dir.is_symlink() or not fonts_dir.is_dir() or not fonts_dir.resolve().is_relative_to(root):
         return ["profile/assets/fonts: missing, symlink, or escapes repo root"]
-    for omitted in CORRUPT_OMITTED_FONTS:
-        op = fonts_dir / omitted
-        if op.is_symlink() or op.exists():
-            errors.append(f"profile/assets/fonts/{omitted}: corrupt upstream WOFF2 must remain omitted")
-    expected = set(CALIBER_FONTS_EXPECTED) | {"caliber-duo.css", "caliber-duo-font-manifest.json"}
-    extra = sorted(p.name for p in fonts_dir.iterdir() if p.name not in expected and p.name not in CORRUPT_OMITTED_FONTS)
+    expected = set(CALIBER_FONTS_EXPECTED) | set(CALIBER_TTFS_EXPECTED) | {"caliber-duo.css", "caliber-duo-font-manifest.json"}
+    extra = sorted(p.name for p in fonts_dir.iterdir() if p.name not in expected)
     if extra:
         errors.append(f"profile/assets/fonts: unexpected extra files {extra}")
     manifest_raw, m_err = _read_contained_bytes(fonts_dir / "caliber-duo-font-manifest.json", root, "profile/assets/fonts/caliber-duo-font-manifest.json")
@@ -317,14 +319,10 @@ def _check_fonts(root: Path, assets: Path) -> list[str]:
         manifest = json.loads(manifest_raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
         return errors + [f"profile/assets/fonts/caliber-duo-font-manifest.json: unreadable ({exc})"]
-    pending = manifest.get("pendingUpstream") if isinstance(manifest, dict) else None
-    if (
-        not isinstance(pending, dict)
-        or not isinstance(pending.get("corruptWoff2"), list) or not pending["corruptWoff2"]
-        or not isinstance(pending.get("missingTtfMasters"), list) or not pending["missingTtfMasters"]
-    ):
-        errors.append("profile/assets/fonts/caliber-duo-font-manifest.json: invalid pendingUpstream disclosures")
+    if isinstance(manifest, dict) and "pendingUpstream" in manifest:
+        errors.append("profile/assets/fonts/caliber-duo-font-manifest.json: unexpected pendingUpstream section after full v1.0.0 sync")
     by_file: dict[str, dict[str, object]] = {}
+    ttfs_by_file: dict[str, dict[str, object]] = {}
     for entry in (manifest.get("fonts") or []) if isinstance(manifest, dict) else []:
         if isinstance(entry, dict) and isinstance(entry.get("woff2"), dict):
             wf = entry["woff2"].get("file")
@@ -333,6 +331,13 @@ def _check_fonts(root: Path, assets: Path) -> list[str]:
                     errors.append(f"profile/assets/fonts/caliber-duo-font-manifest.json: duplicate entry for {wf}")
                 else:
                     by_file[wf] = entry["woff2"]
+        if isinstance(entry, dict) and isinstance(entry.get("ttf"), dict):
+            tf = entry["ttf"].get("file")
+            if isinstance(tf, str):
+                if tf in ttfs_by_file:
+                    errors.append(f"profile/assets/fonts/caliber-duo-font-manifest.json: duplicate entry for {tf}")
+                else:
+                    ttfs_by_file[tf] = entry["ttf"]
     for fname in CALIBER_FONTS_EXPECTED:
         data, f_err = _read_contained_bytes(fonts_dir / fname, root, f"profile/assets/fonts/{fname}")
         if f_err is not None or data is None:
@@ -353,6 +358,23 @@ def _check_fonts(root: Path, assets: Path) -> list[str]:
         got_sha = hashlib.sha256(data).hexdigest()
         if meta.get("sha256") != got_sha:
             errors.append(f"profile/assets/fonts/{fname}: sha256 {got_sha[:12]} != manifest {str(meta.get('sha256'))[:12]}")
+    for fname in CALIBER_TTFS_EXPECTED:
+        data, f_err = _read_contained_bytes(fonts_dir / fname, root, f"profile/assets/fonts/{fname}")
+        if f_err is not None or data is None:
+            errors.append(f_err or f"profile/assets/fonts/{fname}: missing")
+            continue
+        if len(data) < 12 or data[:4] != b"\x00\x01\x00\x00":
+            errors.append(f"profile/assets/fonts/{fname}: invalid TTF sfnt magic/length")
+            continue
+        meta = ttfs_by_file.get(fname)
+        if not meta:
+            errors.append(f"profile/assets/fonts/caliber-duo-font-manifest.json: missing entry for {fname}")
+            continue
+        if meta.get("bytes") != len(data) or isinstance(meta.get("bytes"), bool):
+            errors.append(f"profile/assets/fonts/{fname}: byte count {len(data)} != manifest {meta.get('bytes')!r}")
+        got_sha = hashlib.sha256(data).hexdigest()
+        if meta.get("sha256") != got_sha:
+            errors.append(f"profile/assets/fonts/{fname}: sha256 {got_sha[:12]} != manifest {str(meta.get('sha256'))[:12]}")
     css_raw, c_err = _read_contained_bytes(fonts_dir / "caliber-duo.css", root, "profile/assets/fonts/caliber-duo.css")
     if c_err is not None or css_raw is None:
         errors.append(c_err or "profile/assets/fonts/caliber-duo.css: missing")
@@ -362,8 +384,6 @@ def _check_fonts(root: Path, assets: Path) -> list[str]:
         except UnicodeDecodeError as exc:
             errors.append(f"profile/assets/fonts/caliber-duo.css: invalid UTF-8 ({exc})")
         else:
-            if "caliberdisplay-bold.woff2" in css.casefold():
-                errors.append("profile/assets/fonts/caliber-duo.css: must not declare corrupt CaliberDisplay-Bold.woff2")
             if _CSS_BAD_RE.search(css):
                 errors.append("profile/assets/fonts/caliber-duo.css: forbidden @import, external/active URI, or escape")
             if _CSS_URL_RE.search(_FONT_FACE_RE.sub("", css)):
@@ -444,7 +464,7 @@ def main() -> int:
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
-    print("BRAND_ASSETS_PASS: Caliber Duo v1.0.0 lockups, 3-WOFF2 subset, manifest/CSS & profile/README.md verified.")
+    print("BRAND_ASSETS_PASS: Caliber Duo v1.0.0 lockups, 4-WOFF2 + 4-TTF suite, manifest/CSS & profile/README.md verified.")
     return 0
 
 
