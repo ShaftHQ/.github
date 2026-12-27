@@ -154,7 +154,6 @@ _STALE_EXT_LOCKUP_RE = re.compile(
     r"[^\s\"'<>)]*shaft-lockup-(?:light|dark)\.svg",
     re.I,
 )
-_MD_URL_RE = re.compile(r"https?://[^\s\"'<>)]+", re.I)
 _EXT_URL_RE = re.compile(
     r"(?:(?<=^)|(?<=[\s(\"'=,`<]))"
     r"(?:https?:(?://|%2f%2f)|//(?:(?:[A-Za-z0-9-]+\.)+(?:[A-Za-z]{2,}|xn--[A-Za-z0-9-]{2,})|(?:\d{1,3}\.){3}\d{1,3})\.?(?::\d+)?/)"
