@@ -419,6 +419,161 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         errs4 = mod.check_repo(root4)
         self.assertTrue(any("positive integer" in e for e in errs4), errs4)
 
+    # --- Adv R1 regressions (5 P2 + P3) ---
+    def test_r1_duplicate_style_important_and_opacity_bypass_rejected(self) -> None:
+        cases = [
+            ('fill="#F8FAFC"', 'style="fill: #00335C !important; fill: #F8FAFC"'),
+            ('fill="#FFFFFF" stroke=', 'style="opacity: 0 !important; opacity: 1" fill="#FFFFFF" stroke='),
+            ('fill="#FFFFFF" stroke=', 'style="fill: #00335C !important; fill: #FFFFFF" stroke='),
+        ]
+        for old, new in cases:
+            with self.subTest(new=new):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/assets/shaft-lockup-dark.svg", lambda s, o=old, n=new: s.replace(o, n))
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(errs, f"expected rejection for {new}")
+
+    def test_r1_nested_svg_and_style_transform_d_clip_rejected(self) -> None:
+        nested_svg = (
+            '"/>'
+            '<svg x="3000" y="0" width="900" height="900">'
+            '<path fill="#00335C" d="M 0 0 L 10 10 Z"/>'
+            '</svg></g></svg>'
+        )
+        cases = [
+            ('"/></g></svg>', nested_svg),
+            ('fill="#00335C" d=', 'fill="#00335C" style="transform: translate(1500px, 0px)" d='),
+            ('fill="#00335C" d=', 'fill="#00335C" style="d: path(\'M 2000 2000 L 3000 3000 Z\')" d='),
+            ('fill="#FFFFFF" stroke=', 'fill="#FFFFFF" style="clip-path: inset(50%)" stroke='),
+            ('fill="#FFFFFF" stroke=', 'fill="#FFFFFF" visibility="collapse" stroke='),
+        ]
+        for old, new in cases:
+            with self.subTest(new=new):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/assets/shaft-lockup-dark.svg", lambda s, o=old, n=new: s.replace(o, n, 1))
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(errs, f"expected rejection for {new}")
+
+    def test_r1_invalid_root_group_stroke_width_no_crash(self) -> None:
+        for target, repl in (
+            ('aria-label="SHAFT Engine"', 'aria-label="SHAFT Engine" stroke-width="inherit"'),
+            ('<g transform="translate(24,24) scale(0.1875)">', '<g transform="translate(24,24) scale(0.1875)" stroke-width="abc">'),
+        ):
+            with self.subTest(repl=repl):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/assets/shaft-lockup-light.svg", lambda s, t=target, r=repl: s.replace(t, r, 1))
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("stroke-width" in e for e in errs), errs)
+
+    def test_r1_shields_rgb_parens_protocol_relative_entity_and_5digit_rejected(self) -> None:
+        urls = [
+            "![b](https://img.shields.io/badge/a-b-blue?color=rgb(196,22,42))",
+            "![b](https://img.shields.io/badge/a-b-rgb(196,22,42))",
+            "![b](https://img.shields.io/badge/a-b-blue?color=hsl(353.1,79.8%,42.7%))",
+            "![b](https://img.shields.io/badge/a-b-blue?labelColor=rgb(82,99,120))",
+            "![b](https://img.shields.io/badge/a-b-blue?color=rgb(0,121,107))",
+            "![b](https://img.shields.io/badge/a-b-blue?color=06080)",
+            "![b](//img.shields.io/badge/a-b-00796B)",
+            "![b](https://img.shields.io&#x2f;badge/a-b-00796B)",
+        ]
+        for md in urls:
+            with self.subTest(md=md):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, m=md: s + f"\n{m}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("shields badge" in e for e in errs), errs)
+
+    def test_r1_asset_url_encoding_traversal_stale_and_nested_symlink(self) -> None:
+        snippets = [
+            "https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/%2e%2e/README.md",
+            '<img src="../../profile/assets/missing.svg" alt="x">',
+            '<img src="/./profile/assets/missing.svg" alt="x">',
+            '<img srcset="a.svg 1x,profile/assets/missing.svg 2x" alt="x">',
+            "//raw.githubusercontent.com/AutomatestHQ/shaft/main/shaft-lockup-light.svg",
+            "https://raw.github.com/AutomatestHQ/shaft/main/shaft-lockup-light.svg",
+            "https://raw.githubusercontent.com/AutomatestHQ/shaft/main/shaft%2Dlockup%2Dlight.svg",
+        ]
+        for sn in snippets:
+            with self.subTest(sn=sn):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(errs, f"expected rejection for {sn}")
+
+        td_sym, root_sym = self._copy_repo()
+        self.addCleanup(td_sym.cleanup)
+        sub = root_sym / "profile" / "assets" / "sub"
+        sub.mkdir()
+        outside = Path(td_sym.name) / "outside.txt"
+        outside.write_text("x", encoding="utf-8")
+        (sub / "leak.txt").symlink_to(outside)
+        self.assertTrue(any("symlink" in e for e in mod.check_repo(root_sym)))
+
+    def test_r1_p3_quoted_monospace_html5_comment_entities_is_root_and_srcset(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/fonts/caliber-duo.css",
+            lambda s: s.replace(", monospace;", ", 'monospace';"),
+        )
+        self.assertTrue(any("unquoted monospace" in e for e in mod.check_repo(root)))
+
+        td2, root2 = self._copy_repo()
+        self.addCleanup(td2.cleanup)
+        self._mutate(
+            root2,
+            "profile/assets/fonts/caliber-duo.css",
+            lambda s: s + "\n:is(:root) { --caliber-font-mono: 'IBM Plex Mono', 'Courier New', monospace; }\n",
+        )
+        self.assertTrue(any("--caliber-font-mono" in e for e in mod.check_repo(root2)))
+
+        td3, root3 = self._copy_repo()
+        self.addCleanup(td3.cleanup)
+        self._mutate(root3, "profile/README.md", lambda s: s + "\n<!--> ChaosEngine -->\n")
+        self.assertTrue(any("ChaosEngine" in e for e in mod.check_repo(root3)))
+
+        td4, root4 = self._copy_repo()
+        self.addCleanup(td4.cleanup)
+        self._mutate(root4, "profile/README.md", lambda s: s + "\nAUTOMA&#x2d;TEST\n&#x23;06080D\n")
+        errs4 = mod.check_repo(root4)
+        self.assertTrue(any("AUTOMA-TEST" in e for e in errs4), errs4)
+        self.assertTrue(any("#06080D" in e for e in errs4), errs4)
+
+        td5, root5 = self._copy_repo()
+        self.addCleanup(td5.cleanup)
+        self._mutate(
+            root5,
+            "profile/assets/fonts/caliber-duo.css",
+            lambda s: s.replace("font-display: swap;", "font-display: swap; unicode-range: U+0000-00FF;", 1),
+        )
+        self.assertTrue(any("unicode-range" in e for e in mod.check_repo(root5)))
+
+        td6, root6 = self._copy_repo()
+        self.addCleanup(td6.cleanup)
+        self._mutate(
+            root6,
+            "profile/README.md",
+            lambda s: s.replace(
+                'srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-dark.svg"',
+                'srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-dark.svg 1x, https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-dark.svg 2x"',
+            ),
+        )
+        self.assertTrue(any("ratio" in e for e in mod.check_repo(root6)))
+
+        with self.assertRaises(ValueError):
+            mod._path_bbox("Z", mod.IDENTITY)
+        cols, errs_slash = mod._normalize_colors_with_alpha("rgb(0, 85, 150 /)")
+        self.assertTrue(errs_slash, cols)
+        cols_turn, errs_turn = mod._normalize_colors_with_alpha("hsl(0.985turn, 100%, 61.6%)")
+        self.assertEqual(errs_turn, [])
+        self.assertTrue(cols_turn)
+
 
 if __name__ == "__main__":
     unittest.main()

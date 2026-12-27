@@ -92,6 +92,8 @@ _SVG_COLOR_ATTRS = (
     "fill", "stroke", "stop-color", "flood-color", "lighting-color",
     "color", "solid-color", "background", "background-color",
 )
+_SVG_FORBIDDEN_STYLE_PROPS = frozenset({"transform", "d", "clip-path", "mask"})
+_ALLOWED_FF_PROPS = frozenset({"font-family", "font-weight", "font-style", "font-display", "src"})
 _SVG_FORBIDDEN_URI_RE = re.compile(
     r"(?:javascript:|vbscript:|data:|file:|ftp:|https?:|//|\burl\s*\(|\bexpression\s*\(|\\)",
     re.I,
@@ -113,19 +115,22 @@ _TF_OP_RE = re.compile(r"([a-zA-Z]+)\s*\(([^)]*)\)")
 _HEX_RE = re.compile(r"#([0-9a-fA-F]{3,8})(?![0-9a-fA-F])")
 _FUNC_COLOR_RE = re.compile(r"\b(rgba?|hsla?)\s*\(([^)]*)\)", re.I)
 _FUNC_COLOR_HEAD_RE = re.compile(r"\b(?:rgba?|hsla?)\s*\(", re.I)
-_SHIELDS_URL_RE = re.compile(r"https?://(?:www\.)?img\.shields\.io/[^\s\"'<>)]*", re.I)
+_SHIELDS_URL_RE = re.compile(
+    r"(?:https?:)?//(?:www\.)?img\.shields\.io/(?:[^\s\"'<>()]|\([^)\s\"'<>]*\))*",
+    re.I,
+)
 _BADGE_COLOR_PARAMS = frozenset({"color", "labelcolor", "colora", "colorb", "logocolor"})
 _RAW_ASSET_URL_RE = re.compile(
-    r"https?://(?:raw\.githubusercontent\.com/ShaftHQ/\.github/|(?:www\.)?github\.com/ShaftHQ/\.github/(?:raw|blob)/)"
-    r"([^\s\"'<>)?#]+)/profile/assets/([A-Za-z0-9._/-]+)",
+    r"(?:https?:)?//(?:raw\.githubusercontent\.com/ShaftHQ/\.github/|raw\.github\.com/ShaftHQ/\.github/|(?:www\.)?github\.com/ShaftHQ/\.github/(?:raw|blob)/)"
+    r"([^\s\"'<>)?#]+)/profile/assets/([A-Za-z0-9._/%-]+)",
     re.I,
 )
 _LOCAL_ASSET_RE = re.compile(
-    r"(?:^|[\s(\"'=])(?:\.\.?/|/)?(?:profile/)?assets/([A-Za-z0-9._/-]+)",
+    r"(?:^|[\s(\"'=,])(?:\.\.?/|/)*(?:profile/)?assets/([A-Za-z0-9._/%-]+)",
     re.I,
 )
 _STALE_EXT_LOCKUP_RE = re.compile(
-    r"https?://(?:raw\.githubusercontent\.com/AutomatestHQ/shaft/|(?:www\.)?github\.com/AutomatestHQ/shaft/(?:raw|blob)/)"
+    r"(?:https?:)?//(?:raw\.githubusercontent\.com/AutomatestHQ/shaft/|raw\.github\.com/AutomatestHQ/shaft/|(?:www\.)?github\.com/AutomatestHQ/shaft/(?:raw|blob)/)"
     r"[^\s\"'<>)]*shaft-lockup-(?:light|dark)\.svg",
     re.I,
 )
@@ -436,6 +441,10 @@ def _parse_style(style: str) -> tuple[dict[str, str], list[tuple[str, str]], lis
             errs.append(f"malformed style declaration {item!r}")
             continue
         k, v = parsed[0].lower(), parsed[1]
+        if "!" in v:
+            errs.append(f"forbidden '!' modifier in style declaration {item!r}")
+        if k in out:
+            errs.append(f"duplicate style property {k!r}")
         out[k] = v
         pairs.append((k, v))
     return out, pairs, errs
@@ -463,6 +472,9 @@ def _normalize_colors_with_alpha(val: str) -> tuple[list[tuple[str, float]], lis
         matched_spans.append(m.span())
         kind = m.group(1).lower()
         raw_args = m.group(2).strip()
+        if raw_args.startswith("/") or raw_args.endswith("/") or raw_args.count("/") > 1:
+            errors.append(f"invalid color {m.group(0)!r}")
+            continue
         parts = [p.strip() for p in re.split(r"[\s,/]+", raw_args) if p.strip()]
         if len(parts) not in (3, 4):
             errors.append(f"invalid color {m.group(0)!r}")
@@ -479,8 +491,17 @@ def _normalize_colors_with_alpha(val: str) -> tuple[list[tuple[str, float]], lis
                 ]
                 r, g, b = (max(0, min(255, c)) for c in rgb)
             else:
-                hue_str = re.sub(r"deg$", "", parts[0], flags=re.I)
-                h_raw = _parse_num(hue_str)
+                hp = parts[0].strip().lower()
+                if hp.endswith("turn"):
+                    h_raw = _parse_num(hp[:-4]) * 360.0
+                elif hp.endswith("grad"):
+                    h_raw = _parse_num(hp[:-4]) * 0.9
+                elif hp.endswith("rad"):
+                    h_raw = math.degrees(_parse_num(hp[:-3]))
+                elif hp.endswith("deg"):
+                    h_raw = _parse_num(hp[:-3])
+                else:
+                    h_raw = _parse_num(hp)
                 if not parts[1].endswith("%") or not parts[2].endswith("%"):
                     raise ValueError("hsl saturation/lightness must use %")
                 hue = (h_raw % 360.0) / 360.0
@@ -512,7 +533,8 @@ def _hex_pat(hx: str) -> re.Pattern[str]:
 
 def _scan_text_hexes(label: str, text: str, banned: frozenset[str]) -> list[str]:
     errors = [f"{label}: banned hex {hx}" for hx in sorted(banned) if _hex_pat(hx).search(text)]
-    cols, _ = _normalize_colors_with_alpha(text)
+    cols, c_errs = _normalize_colors_with_alpha(text)
+    errors.extend(f"{label}: {ce}" for ce in c_errs)
     for hx, _ in cols:
         if hx in banned:
             msg = f"{label}: banned hex {hx}"
@@ -567,6 +589,8 @@ def _path_bbox(d: str, mat: Matrix) -> tuple[float, float, float, float]:
             pos = m.end()
             args_for_cmd = 0
             if cmd == "Z":
+                if not xs:
+                    raise ValueError("Z command without prior subpath")
                 cx, cy = sx, sy
                 xs_pt, ys_pt = _apply(mat, cx, cy)
                 xs.append(xs_pt)
@@ -701,7 +725,7 @@ def _pad_bbox(bbox: tuple[float, float, float, float], sw: float, mat: Matrix) -
 def _is_hidden_or_translucent(st: dict[str, str], attrib: dict[str, str]) -> bool:
     if (_eff_attr(st, attrib, "display", "") or "").strip().lower() == "none":
         return True
-    if (_eff_attr(st, attrib, "visibility", "") or "").strip().lower() == "hidden":
+    if (_eff_attr(st, attrib, "visibility", "") or "").strip().lower() in ("hidden", "collapse"):
         return True
     for op_attr in ("opacity", "fill-opacity"):
         raw = _eff_attr(st, attrib, op_attr)
@@ -805,14 +829,14 @@ def _check_svg(label: str, raw_bytes: bytes, product: str, expected_aria: str, i
     style_cache: dict[int, dict[str, str]] = {}
     for el in xml_root.iter():
         tag = el.tag.rsplit("}", 1)[-1].lower()
-        if tag in _SVG_FORBIDDEN_TAGS:
+        if tag in _SVG_FORBIDDEN_TAGS or (el is not xml_root and tag == "svg"):
             errors.append(f"{label}: forbidden SVG tag <{tag}>")
         st, st_pairs, st_errs = _parse_style(el.attrib.get("style", ""))
         style_cache[id(el)] = st
         errors.extend(f"{label}: {se}" for se in st_errs)
         for attr, val in el.attrib.items():
             aname = attr.rsplit("}", 1)[-1].lower()
-            if aname.startswith("on") or aname in ("href", "base"):
+            if aname.startswith("on") or aname in ("href", "base", "clip-path", "mask"):
                 errors.append(f"{label}: forbidden SVG attribute {attr!r}")
             if "\\" in val:
                 errors.append(f"{label}: forbidden backslash in attribute {attr!r}")
@@ -830,6 +854,8 @@ def _check_svg(label: str, raw_bytes: bytes, product: str, expected_aria: str, i
                     elif product == "automatest" and hx == "#526378":
                         errors.append(f"{label}: automatest SVG must not contain {hx}")
         for k, v in st_pairs:
+            if k in _SVG_FORBIDDEN_STYLE_PROPS:
+                errors.append(f"{label}: forbidden SVG style property {k!r}")
             if k in _SVG_COLOR_ATTRS:
                 _check_svg_color_list(label, v, product, errors)
             elif k in ("width", "height", "stroke-width", "r", "rx", "ry"):
@@ -868,8 +894,11 @@ def _check_svg(label: str, raw_bytes: bytes, product: str, expected_aria: str, i
     g0_color = _resolve_paint(_eff_attr(g0_st, groups[0].attrib, "color"), root_color, root_color)
     root_fill = _resolve_paint(_eff_attr(root_st, xml_root.attrib, "fill"), "", root_color)
     g0_fill = _resolve_paint(_eff_attr(g0_st, groups[0].attrib, "fill"), root_fill, g0_color)
-    root_sw = _parse_num(_eff_attr(root_st, xml_root.attrib, "stroke-width", "0") or "0")
-    g0_sw = _parse_num(_eff_attr(g0_st, groups[0].attrib, "stroke-width", str(root_sw)) or str(root_sw))
+    try:
+        root_sw = _parse_num(_eff_attr(root_st, xml_root.attrib, "stroke-width", "0") or "0")
+        g0_sw = _parse_num(_eff_attr(g0_st, groups[0].attrib, "stroke-width", str(root_sw)) or str(root_sw))
+    except ValueError as exc:
+        return errors + [f"{label}: invalid stroke-width ({exc})"], (canvas_w, canvas_h)
 
     tile_rects = [ch for ch in groups[0] if ch.tag.rsplit("}", 1)[-1].lower() == "rect"]
     if not tile_rects:
@@ -1001,13 +1030,14 @@ def _check_svg(label: str, raw_bytes: bytes, product: str, expected_aria: str, i
 def _check_mono_value(val: str) -> str | None:
     if _CSS_URL_RE.search(val) or "var(" in val.lower():
         return f"invalid --caliber-font-mono value {val!r}"
-    fams = [_unquote_css_str(p).strip() for p in _split_top_level(val, ",")]
+    raw_fams = [p.strip() for p in _split_top_level(val, ",")]
+    fams = [_unquote_css_str(p).strip() for p in raw_fams]
     if not fams or any(not f for f in fams):
         return f"empty family in --caliber-font-mono value {val!r}"
     if fams[0] != "IBM Plex Mono":
         return f"--caliber-font-mono must start with 'IBM Plex Mono', got {fams[0]!r}"
-    if fams[-1].lower() != "monospace":
-        return f"--caliber-font-mono must end with monospace fallback, got {fams[-1]!r}"
+    if raw_fams[-1].lower() != "monospace":
+        return f"--caliber-font-mono must end with unquoted monospace keyword, got {raw_fams[-1]!r}"
     for f in fams:
         if f.lower() not in ALLOWED_MONO_FAMILIES:
             return f"--caliber-font-mono contains disallowed non-mono family {f!r}"
@@ -1058,6 +1088,8 @@ def _check_css(css_raw: bytes) -> list[str]:
                 k, v = parsed[0].lower(), parsed[1]
                 if k in props:
                     errors.append(f"{label}: duplicate @font-face property {k!r}")
+                if k not in _ALLOWED_FF_PROPS:
+                    errors.append(f"{label}: unexpected @font-face property {k!r}")
                 props[k] = v
                 if re.search(r"#[0-9a-fA-F]{5}(?![0-9a-fA-F])|#[0-9a-fA-F]{7}(?![0-9a-fA-F])", v):
                     errors.append(f"{label}: invalid hex length in {v!r}")
@@ -1087,7 +1119,9 @@ def _check_css(css_raw: bytes) -> list[str]:
         else:
             if _CSS_URL_RE.search(blk.prelude):
                 errors.append(f"{label}: url() forbidden outside @font-face")
-            is_root = any(sel.strip().lower() == ":root" for sel in _split_top_level(blk.prelude, ","))
+            if re.search(r"#[0-9a-fA-F]{5}(?![0-9a-fA-F])|#[0-9a-fA-F]{7}(?![0-9a-fA-F])", blk.prelude):
+                errors.append(f"{label}: invalid hex length in selector {blk.prelude!r}")
+            is_root = bool(re.search(r":root\b", blk.prelude, re.I))
             for d_raw in blk.decls_raw:
                 parsed = _split_decl(d_raw)
                 if parsed is None:
@@ -1249,11 +1283,22 @@ def _strip_html_comments(text: str) -> tuple[str, bool]:
             out.append(text[pos:])
             break
         out.append(text[pos:start])
-        end = text.find("-->", start + 4)
-        if end == -1:
+        body_start = start + 4
+        if text[body_start:].startswith(">"):
+            pos = body_start + 1
+            continue
+        if text[body_start:].startswith("->"):
+            pos = body_start + 2
+            continue
+        end_std = text.find("-->", body_start)
+        end_bang = text.find("--!>", body_start)
+        if end_std == -1 and end_bang == -1:
             unclosed = True
             break
-        pos = end + 3
+        if end_std != -1 and (end_bang == -1 or end_std < end_bang):
+            pos = end_std + 3
+        else:
+            pos = end_bang + 4
     return "".join(out), unclosed
 
 
@@ -1302,37 +1347,51 @@ def _resolve_asset_ref(ref: str, assets: Path, root: Path) -> Path | None:
     return target
 
 
+def _unquote_stable(raw: str) -> str:
+    cur = raw
+    for _ in range(5):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def _extract_svg_name_from_ref(ref: str) -> str | None:
-    raw = ref.strip()
+    raw = _unquote_stable(ref.strip())
     m = _RAW_ASSET_URL_RE.fullmatch(raw)
     if m:
-        return m.group(2)
-    lm = re.fullmatch(r"(?:\.\.?/|/)?(?:profile/)?assets/([A-Za-z0-9._/-]+)", raw, re.I)
+        return _unquote_stable(m.group(2))
+    lm = re.fullmatch(r"(?:\.\.?/|/)*(?:profile/)?assets/([A-Za-z0-9._/%-]+)", raw, re.I)
     if lm:
-        return lm.group(1)
+        return _unquote_stable(lm.group(1))
     return None
 
 
 def _check_badge_token(tok: str) -> str | None:
-    t = unquote(tok).strip()
+    t = _unquote_stable(tok).strip()
     if not t:
         return None
     if re.fullmatch(r"(?:#)?[0-9a-fA-F]{3,8}", t):
         h = t.lstrip("#").upper()
         if len(h) in (3, 4):
             norm = "".join(c * 2 for c in h[:3])
-            return norm if norm in BANNED_BADGE_HEXES else None
+            return f"disallowed hex #{norm}" if norm in BANNED_BADGE_HEXES else None
         if len(h) in (6, 8):
             if h[:6] in BANNED_BADGE_HEXES:
-                return h[:6]
+                return f"disallowed hex #{h[:6]}"
             if len(h) == 8 and h[2:] in BANNED_BADGE_HEXES:
-                return h[2:]
+                return f"disallowed hex #{h[2:]}"
+        else:
+            return f"invalid hex color #{h}"
         return None
-    cols, _ = _normalize_colors_with_alpha(t)
+    cols, errs = _normalize_colors_with_alpha(t)
+    if errs:
+        return f"invalid color token {t!r}"
     for hx, _ in cols:
         bare = hx.lstrip("#")
         if bare in BANNED_BADGE_HEXES:
-            return bare
+            return f"disallowed hex #{bare}"
     return None
 
 
@@ -1340,25 +1399,25 @@ def _check_shields_url(url: str) -> list[str]:
     errors: list[str] = []
     clean = html.unescape(url)
     sp = urlsplit(clean)
-    path = unquote(sp.path)
+    path = _unquote_stable(sp.path)
     path_no_ext = re.sub(r"\.(?:svg|png|json|gif)$", "", path, flags=re.I)
     last_seg = path_no_ext.rsplit("/", 1)[-1]
     if "-" in last_seg:
         tail = last_seg.rsplit("-", 1)[-1]
         bad = _check_badge_token(tail)
         if bad:
-            errors.append(f"profile/README.md: shields badge uses disallowed hex #{bad}")
+            errors.append(f"profile/README.md: shields badge uses {bad}")
     for m in re.finditer(r"(?:#|%23)([0-9a-fA-F]{3,8})(?![0-9a-fA-F])", path_no_ext, re.I):
         bad = _check_badge_token(m.group(1))
         if bad:
-            errors.append(f"profile/README.md: shields badge uses disallowed hex #{bad}")
+            errors.append(f"profile/README.md: shields badge uses {bad}")
     qs = parse_qs(sp.query, keep_blank_values=True)
     for qk, qvals in qs.items():
         if qk.lower() in _BADGE_COLOR_PARAMS:
             for qv in qvals:
                 bad = _check_badge_token(qv)
                 if bad:
-                    errors.append(f"profile/README.md: shields badge {qk} uses disallowed hex #{bad}")
+                    errors.append(f"profile/README.md: shields badge {qk} uses {bad}")
     return errors
 
 
@@ -1372,13 +1431,23 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         return [f"profile/README.md: invalid UTF-8 ({exc})"]
-    if "automa-test" in text.casefold():
+    unesc = html.unescape(text)
+    unq = _unquote_stable(unesc)
+    if "automa-test" in text.casefold() or "automa-test" in unesc.casefold():
         errors.append("profile/README.md: forbidden legacy AUTOMA-TEST string")
-    if _STALE_EXT_LOCKUP_RE.search(text):
+    if _STALE_EXT_LOCKUP_RE.search(text) or _STALE_EXT_LOCKUP_RE.search(unq):
         errors.append("profile/README.md: stale external AutomatestHQ/shaft lockup URL")
-    errors.extend(_scan_text_hexes("profile/README.md", text, BANNED_LEGACY_HEXES))
-    for url in _SHIELDS_URL_RE.findall(text):
-        errors.extend(_check_shields_url(url))
+    for err_msg in _scan_text_hexes("profile/README.md", text, BANNED_LEGACY_HEXES):
+        errors.append(err_msg)
+    if unesc != text:
+        for err_msg in _scan_text_hexes("profile/README.md", unesc, BANNED_LEGACY_HEXES):
+            if err_msg not in errors:
+                errors.append(err_msg)
+    seen_shields: set[str] = set()
+    for url in _SHIELDS_URL_RE.findall(text) + _SHIELDS_URL_RE.findall(unesc):
+        if url not in seen_shields:
+            seen_shields.add(url)
+            errors.extend(_check_shields_url(url))
 
     stripped_html, unclosed_comment = _strip_html_comments(text)
     if unclosed_comment:
@@ -1391,14 +1460,14 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
         if bad in prose:
             errors.append(f"profile/README.md: legacy PascalCase product name {bad!r}")
 
-    for m in _RAW_ASSET_URL_RE.finditer(text):
-        ref, rel = m.group(1), m.group(2)
+    for m in _RAW_ASSET_URL_RE.finditer(unesc):
+        ref, rel = m.group(1), _unquote_stable(m.group(2))
         if ref != "main":
             errors.append(f"profile/README.md: raw asset URL uses non-main ref {ref!r} for {rel}")
         if _resolve_asset_ref(rel, assets, root) is None:
             errors.append(f"profile/README.md: broken or escaped raw asset reference {rel}")
-    for m in _LOCAL_ASSET_RE.finditer(_MD_URL_RE.sub("", text)):
-        rel = m.group(1)
+    for m in _LOCAL_ASSET_RE.finditer(_MD_URL_RE.sub("", unesc)):
+        rel = _unquote_stable(m.group(1))
         if _resolve_asset_ref(rel, assets, root) is None:
             errors.append(f"profile/README.md: broken or escaped local asset reference {rel}")
 
@@ -1426,10 +1495,11 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
             if src_name and src_name in svg_dims:
                 checked_svgs.append(src_name)
             for ss in sources:
-                ss_first = ss.split(",", 1)[0].strip().split()[0] if ss.strip() else ""
-                ss_name = _extract_svg_name_from_ref(ss_first)
-                if ss_name and ss_name in svg_dims and ss_name not in checked_svgs:
-                    checked_svgs.append(ss_name)
+                for cand in ss.split(","):
+                    ss_tok = cand.strip().split()[0] if cand.strip() else ""
+                    ss_name = _extract_svg_name_from_ref(ss_tok)
+                    if ss_name and ss_name in svg_dims and ss_name not in checked_svgs:
+                        checked_svgs.append(ss_name)
             if not checked_svgs:
                 errors.append(f"profile/README.md: <picture> <img> src {img.get('src', '')!r} does not resolve to known SVG lockup")
                 continue
@@ -1449,9 +1519,9 @@ def check_repo(root: Path) -> list[str]:
     if _has_parent_symlink(assets, root) or not assets.is_dir() or not assets.resolve().is_relative_to(root.resolve()):
         return ["profile/assets: missing, symlink, or escapes repo root"]
     errors: list[str] = []
-    for entry in sorted(assets.iterdir()):
+    for entry in sorted(assets.rglob("*")):
         if entry.is_symlink():
-            errors.append(f"profile/assets/{entry.name}: unexpected symlink")
+            errors.append(f"profile/assets/{entry.relative_to(assets).as_posix()}: unexpected symlink")
     found_svgs = sorted(p.name for p in assets.iterdir() if p.suffix.lower() == ".svg" and not p.is_symlink())
     if found_svgs != sorted(WIDE_LOCKUPS):
         errors.append(f"profile/assets: SVG set {found_svgs} != {sorted(WIDE_LOCKUPS)}")
