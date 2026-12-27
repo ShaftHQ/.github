@@ -971,7 +971,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
 
         result = unittest.TestResult()
         _Probe().run(result)
+        self.assertEqual(result.errors, [])
         self.assertEqual(len(result.failures), 1)
+        self.assertIn("boom", result.failures[0][1])
         self.assertEqual(len(captured), 1)
         self.assertFalse(captured[0].parent.exists())
 
