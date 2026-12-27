@@ -26,6 +26,7 @@ BANNED_LEGACY_HEXES = frozenset({
     "#E11D48",
 })
 BANNED_BADGE_HEXES = frozenset({hx.lstrip("#") for hx in BANNED_LEGACY_HEXES} | {"00796B", "526378", "C4162A"})
+BANNED_BADGE_NAMES = frozenset({"teal"})
 BANNED_CSS_HEXES = BANNED_LEGACY_HEXES | frozenset({"#526378", "#C4162A"})
 
 WIDE_LOCKUP_H = 240.0
@@ -116,10 +117,11 @@ _NUM_FULL_RE = re.compile(rf"^{_NUM_STR}$")
 _PATH_TOKEN_RE = re.compile(rf"[A-Za-z]|{_NUM_STR}")
 _TF_OP_RE = re.compile(r"([a-zA-Z]+)\s*\(([^)]*)\)")
 _HEX_RE = re.compile(r"#([0-9a-fA-F]{3,8})(?![0-9a-fA-F])")
-_FUNC_COLOR_RE = re.compile(r"\b(rgba?|hsla?)\s*\(([^)]*)\)", re.I)
+_FUNC_COLOR_RE = re.compile(r"\b(rgba?|hsla?)\(([^)]*)\)", re.I)
 _FUNC_COLOR_HEAD_RE = re.compile(r"\b(?:rgba?|hsla?)\s*\(", re.I)
-_SHIELDS_URL_RE = re.compile(
-    r"(?:https?:)?//(?:www\.)?img\.shields\.io/(?:[^\s\"'<>()]|\([^)\"'<>]*\))*",
+_SHIELDS_HOST_RE = re.compile(r"(?:https?:)?//(?:www\.)?img\.shields\.io\.?/", re.I)
+_TAB_ENTITY_RE = re.compile(
+    r"&(?:Tab;|NewLine;|#0*(?:9|10|13)(?:;|(?![0-9]))|#x0*(?:9|a|d)(?:;|(?![0-9a-f])))",
     re.I,
 )
 _BADGE_COLOR_PARAMS = frozenset({"color", "labelcolor", "colora", "colorb", "logocolor"})
@@ -129,7 +131,7 @@ _RAW_ASSET_URL_RE = re.compile(
     re.I,
 )
 _LOCAL_ASSET_RE = re.compile(
-    r"(?:^|[\s(\"'=,])(?:\.\.?/|/)*(?:profile/)?assets/([A-Za-z0-9._/%-]+)",
+    r"(?:^|[\s(\"'=,`<])(?:/|[A-Za-z0-9._+%~-]+/)*(?:profile/)?assets/([A-Za-z0-9._/%-]+)",
     re.I,
 )
 _STALE_EXT_LOCKUP_RE = re.compile(
@@ -480,41 +482,68 @@ def _normalize_colors_with_alpha(val: str) -> tuple[list[tuple[str, float]], lis
         matched_spans.append(m.span())
         kind = m.group(1).lower()
         raw_args = m.group(2).strip()
-        if raw_args.startswith("/") or raw_args.endswith("/") or raw_args.count("/") > 1:
+        has_comma = "," in raw_args
+        has_slash = "/" in raw_args
+        if has_comma and has_slash:
             errors.append(f"invalid color {m.group(0)!r}")
             continue
-        parts = [p.strip() for p in re.split(r"[\s,/]+", raw_args) if p.strip()]
-        if len(parts) not in (3, 4):
-            errors.append(f"invalid color {m.group(0)!r}")
-            continue
+        if has_slash:
+            if raw_args.count("/") != 1:
+                errors.append(f"invalid color {m.group(0)!r}")
+                continue
+            main_s, alpha_s = (s.strip() for s in raw_args.split("/", 1))
+            main_parts = [p for p in main_s.split() if p]
+            if len(main_parts) != 3 or not alpha_s or len(alpha_s.split()) != 1:
+                errors.append(f"invalid color {m.group(0)!r}")
+                continue
+            parts = main_parts + [alpha_s]
+        elif has_comma:
+            parts = [p.strip() for p in raw_args.split(",")]
+            if len(parts) not in (3, 4) or any(not p for p in parts):
+                errors.append(f"invalid color {m.group(0)!r}")
+                continue
+        else:
+            parts = [p for p in raw_args.split() if p]
+            if len(parts) != 3:
+                errors.append(f"invalid color {m.group(0)!r}")
+                continue
         try:
+            def _cnum(raw_n: str) -> float:
+                ns = raw_n.strip()
+                if not _NUM_FULL_RE.match(ns):
+                    raise ValueError(f"invalid color number: {raw_n!r}")
+                return _finite(float(ns), raw_n)
+
             alpha = 1.0
             if len(parts) == 4:
                 ap = parts[3]
-                alpha = _finite(_parse_num(ap[:-1]) / 100.0 if ap.endswith("%") else _parse_num(ap), ap)
+                alpha = _finite(_cnum(ap[:-1]) / 100.0 if ap.endswith("%") else _cnum(ap), ap)
             if kind.startswith("rgb"):
+                pct_flags = [p.endswith("%") for p in parts[:3]]
+                if any(pct_flags) and not all(pct_flags):
+                    raise ValueError("rgb channels must be all % or all unitless")
                 rgb = [
-                    round(_finite(_parse_num(p[:-1]) * 2.55, p)) if p.endswith("%") else round(_finite(_parse_num(p), p))
+                    round(_finite(_cnum(p[:-1]) * 2.55, p)) if p.endswith("%") else round(_finite(_cnum(p), p))
                     for p in parts[:3]
                 ]
                 r, g, b = (max(0, min(255, c)) for c in rgb)
             else:
                 hp = parts[0].strip().lower()
                 if hp.endswith("turn"):
-                    h_raw = _finite(_parse_num(hp[:-4]) * 360.0, hp)
+                    h_raw = _finite(_cnum(hp[:-4]) * 360.0, hp)
                 elif hp.endswith("grad"):
-                    h_raw = _finite(_parse_num(hp[:-4]) * 0.9, hp)
+                    h_raw = _finite(_cnum(hp[:-4]) * 0.9, hp)
                 elif hp.endswith("rad"):
-                    h_raw = _finite(math.degrees(_parse_num(hp[:-3])), hp)
+                    h_raw = _finite(math.degrees(_cnum(hp[:-3])), hp)
                 elif hp.endswith("deg"):
-                    h_raw = _finite(_parse_num(hp[:-3]), hp)
+                    h_raw = _finite(_cnum(hp[:-3]), hp)
                 else:
-                    h_raw = _finite(_parse_num(hp), hp)
+                    h_raw = _finite(_cnum(hp), hp)
                 if not parts[1].endswith("%") or not parts[2].endswith("%"):
                     raise ValueError("hsl saturation/lightness must use %")
                 hue = _finite((h_raw % 360.0) / 360.0, hp)
-                sat = _finite(_parse_num(parts[1][:-1]) / 100.0, parts[1])
-                lig = _finite(_parse_num(parts[2][:-1]) / 100.0, parts[2])
+                sat = _finite(_cnum(parts[1][:-1]) / 100.0, parts[1])
+                lig = _finite(_cnum(parts[2][:-1]) / 100.0, parts[2])
                 rf, gf, bf = colorsys.hls_to_rgb(hue, max(0.0, min(1.0, lig)), max(0.0, min(1.0, sat)))
                 r, g, b = (round(_finite(rf * 255, "hsl r")), round(_finite(gf * 255, "hsl g")), round(_finite(bf * 255, "hsl b")))
         except (ValueError, OverflowError):
@@ -936,9 +965,17 @@ def _check_svg(label: str, raw_bytes: bytes, product: str, expected_aria: str, i
             errors.append(f"{label}: emblem tile overflows canvas")
         tile_color = _resolve_paint(_eff_attr(tile_st, tile_node.attrib, "color"), g0_color, g0_color)
         tile_fill = _resolve_paint(_eff_attr(tile_st, tile_node.attrib, "fill"), g0_fill, tile_color)
-        tile_pairs, _ = _normalize_colors_with_alpha(tile_fill)
-        if not g0_hidden and not _is_hidden_or_translucent(tile_st, tile_node.attrib) and any(
-            col == "#FFFFFF" and alpha >= 1.0 for col, alpha in tile_pairs
+        tile_tf = tile_fill.strip()
+        tile_pairs, tile_errs = _normalize_colors_with_alpha(tile_tf)
+        single_color = bool(_HEX_RE.fullmatch(tile_tf) or _FUNC_COLOR_RE.fullmatch(tile_tf))
+        if (
+            not g0_hidden
+            and not _is_hidden_or_translucent(tile_st, tile_node.attrib)
+            and single_color
+            and not tile_errs
+            and len(tile_pairs) == 1
+            and tile_pairs[0][0] == "#FFFFFF"
+            and tile_pairs[0][1] >= 1.0
         ):
             valid_white_tile = tile_inner_bbox
     except ValueError as exc:
@@ -1135,7 +1172,7 @@ def _check_css(css_raw: bytes) -> list[str]:
                 errors.append(f"{label}: url() forbidden outside @font-face")
             if re.search(r"#[0-9a-fA-F]{5}(?![0-9a-fA-F])|#[0-9a-fA-F]{7}(?![0-9a-fA-F])", blk.prelude):
                 errors.append(f"{label}: invalid hex length in selector {blk.prelude!r}")
-            is_root = bool(re.search(r":root\b", blk.prelude, re.I))
+            is_root = bool(re.search(r":root(?![A-Za-z0-9_-])", blk.prelude, re.I))
             for d_raw in blk.decls_raw:
                 parsed = _split_decl(d_raw)
                 if parsed is None:
@@ -1325,7 +1362,9 @@ class _PictureParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        amap = {k.lower(): (v if v is not None else "") for k, v in attrs}
+        amap: dict[str, str] = {}
+        for k, v in attrs:
+            amap.setdefault(k.lower(), v if v is not None else "")
         if t == "picture":
             self._stack.append({"sources": [], "imgs": []})
         elif self._stack:
@@ -1372,20 +1411,50 @@ def _unquote_stable(raw: str) -> str:
 
 
 def _extract_svg_name_from_ref(ref: str) -> str | None:
-    raw = _unquote_stable(ref.strip())
+    raw = _unquote_stable(ref.strip()).split("?", 1)[0].split("#", 1)[0]
     m = _RAW_ASSET_URL_RE.fullmatch(raw)
     if m:
         return _unquote_stable(m.group(2))
-    lm = re.fullmatch(r"(?:\.\.?/|/)*(?:profile/)?assets/([A-Za-z0-9._/%-]+)", raw, re.I)
+    lm = _LOCAL_ASSET_RE.fullmatch(raw)
     if lm:
         return _unquote_stable(lm.group(1))
     return None
 
 
+def _extract_shields_urls(s: str) -> list[str]:
+    urls: list[str] = []
+    n = len(s)
+    last_end = 0
+    for m in _SHIELDS_HOST_RE.finditer(s):
+        if m.start() < last_end:
+            continue
+        i = m.end()
+        depth = 0
+        while i < n:
+            ch = s[i]
+            if ch == "\\" and i + 1 < n and s[i + 1] in "()\\":
+                i += 2
+                continue
+            if ch.isspace() or ch in "\"'<>":
+                break
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            i += 1
+        last_end = i
+        urls.append(s[m.start():i])
+    return urls
+
+
 def _check_badge_token(tok: str) -> str | None:
-    t = _unquote_stable(tok).strip()
+    t = re.sub(r"[\t\r\n]+", "", _unquote_stable(tok)).strip()
     if not t:
         return None
+    if t.lower() in BANNED_BADGE_NAMES:
+        return f"disallowed named color {t.lower()!r}"
     if re.fullmatch(r"(?:#)?[0-9a-fA-F]{3,8}", t):
         h = t.lstrip("#").upper()
         if len(h) in (3, 4):
@@ -1413,10 +1482,10 @@ def _check_badge_token(tok: str) -> str | None:
 
 def _check_shields_url(url: str) -> list[str]:
     errors: list[str] = []
-    clean = html.unescape(url)
+    clean = re.sub(r"[\t\r\n]+", "", html.unescape(url))
     sp = urlsplit(clean)
     path = _unquote_stable(sp.path)
-    path_no_ext = re.sub(r"\.(?:svg|png|json|gif)$", "", path, flags=re.I)
+    path_no_ext = re.sub(r"\.(?:svg|png|json|gif)$", "", path.rstrip("/"), flags=re.I).rstrip("/")
     last_seg = path_no_ext.rsplit("/", 1)[-1]
     if "-" in last_seg:
         tail = last_seg.rsplit("-", 1)[-1]
@@ -1459,18 +1528,24 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
         for err_msg in _scan_text_hexes("profile/README.md", unesc, BANNED_LEGACY_HEXES):
             if err_msg not in errors:
                 errors.append(err_msg)
+    unesc_shields = html.unescape(_TAB_ENTITY_RE.sub("", text))
     seen_shields: set[str] = set()
-    shields_candidates = list(_SHIELDS_URL_RE.findall(text)) + list(_SHIELDS_URL_RE.findall(unesc))
-    for am in re.finditer(r"""\b(?:src|href|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)')""", unesc, re.I):
-        aval = am.group(1) if am.group(1) is not None else am.group(2)
-        if "img.shields.io" in aval.lower():
-            shields_candidates.extend(
-                c.strip().split()[0] if am.group(0).lower().startswith("srcset") else c.strip()
-                for c in (aval.split(",") if am.group(0).lower().startswith("srcset") else [aval])
-                if "img.shields.io" in c.lower()
-            )
-    for lm in re.finditer(r"<((?:https?:)?//(?:www\.)?img\.shields\.io/[^>]*)>", unesc, re.I):
-        shields_candidates.append(lm.group(1).strip())
+    shields_candidates: list[str] = []
+    for src_s in (text, unesc, unesc_shields):
+        shields_candidates.extend(_extract_shields_urls(src_s))
+    for src_s in (unesc, unesc_shields):
+        for am in re.finditer(r"""\b(?:src|href|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)')""", src_s, re.I):
+            is_srcset = am.group(0).lower().startswith("srcset")
+            aval = am.group(1) if am.group(1) is not None else am.group(2)
+            aval_clean = aval if is_srcset else re.sub(r"[\t\r\n]+", "", aval)
+            if "img.shields.io" in aval_clean.lower():
+                shields_candidates.extend(
+                    c.strip().split()[0] if is_srcset else c.strip()
+                    for c in (aval_clean.split(",") if is_srcset else [aval_clean])
+                    if "img.shields.io" in c.lower()
+                )
+        for lm in re.finditer(r"<((?:https?:)?//(?:www\.)?img\.shields\.io\.?/[^>]*)>", src_s, re.I):
+            shields_candidates.append(lm.group(1).strip())
     for url in shields_candidates:
         if url not in seen_shields:
             seen_shields.add(url)
@@ -1482,21 +1557,31 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
     for name in REQUIRED_TITLE_CASE:
         if name not in stripped_html:
             errors.append(f"profile/README.md: missing Space-Separated Title Case name {name!r}")
-    prose = _MD_URL_RE.sub("", stripped_html)
+    prose = _MD_URL_RE.sub("", html.unescape(stripped_html))
     for bad in FORBIDDEN_PASCAL_CASE:
         if bad in prose:
             errors.append(f"profile/README.md: legacy PascalCase product name {bad!r}")
 
-    for m in _RAW_ASSET_URL_RE.finditer(unesc):
-        ref, rel = m.group(1), _unquote_stable(m.group(2))
-        if ref != "main":
-            errors.append(f"profile/README.md: raw asset URL uses non-main ref {ref!r} for {rel}")
-        if _resolve_asset_ref(rel, assets, root) is None:
-            errors.append(f"profile/README.md: broken or escaped raw asset reference {rel}")
-    for m in _LOCAL_ASSET_RE.finditer(_MD_URL_RE.sub("", unesc)):
-        rel = _unquote_stable(m.group(1))
-        if _resolve_asset_ref(rel, assets, root) is None:
-            errors.append(f"profile/README.md: broken or escaped local asset reference {rel}")
+    seen_raw: set[tuple[str, str]] = set()
+    for src_s in (unesc, unq) if unq != unesc else (unesc,):
+        for m in _RAW_ASSET_URL_RE.finditer(src_s):
+            ref, rel = m.group(1), _unquote_stable(m.group(2))
+            if (ref, rel) in seen_raw:
+                continue
+            seen_raw.add((ref, rel))
+            if ref != "main":
+                errors.append(f"profile/README.md: raw asset URL uses non-main ref {ref!r} for {rel}")
+            if _resolve_asset_ref(rel, assets, root) is None:
+                errors.append(f"profile/README.md: broken or escaped raw asset reference {rel}")
+    seen_local: set[str] = set()
+    for src_s in (unesc, unq) if unq != unesc else (unesc,):
+        for m in _LOCAL_ASSET_RE.finditer(_MD_URL_RE.sub("", src_s)):
+            rel = _unquote_stable(m.group(1))
+            if rel in seen_local:
+                continue
+            seen_local.add(rel)
+            if _resolve_asset_ref(rel, assets, root) is None:
+                errors.append(f"profile/README.md: broken or escaped local asset reference {rel}")
 
     pic_parser = _PictureParser()
     pic_parser.feed(stripped_html)
@@ -1521,7 +1606,10 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
             checked_svgs: list[str] = []
             if src_name and src_name in svg_dims:
                 checked_svgs.append(src_name)
-            for ss in sources:
+            srcset_vals = list(sources)
+            if img.get("srcset"):
+                srcset_vals.append(img["srcset"])
+            for ss in srcset_vals:
                 for cand in ss.split(","):
                     ss_tok = cand.strip().split()[0] if cand.strip() else ""
                     ss_name = _extract_svg_name_from_ref(ss_tok)
@@ -1549,7 +1637,11 @@ def check_repo(root: Path) -> list[str]:
     for entry in sorted(assets.rglob("*")):
         if entry.is_symlink():
             errors.append(f"profile/assets/{entry.relative_to(assets).as_posix()}: unexpected symlink")
-    found_svgs = sorted(p.name for p in assets.iterdir() if p.suffix.lower() == ".svg" and not p.is_symlink())
+    found_svgs = sorted(
+        p.relative_to(assets).as_posix()
+        for p in assets.rglob("*")
+        if (p.suffix.lower() == ".svg" or p.name.lower() == ".svg") and not p.is_symlink()
+    )
     if found_svgs != sorted(WIDE_LOCKUPS):
         errors.append(f"profile/assets: SVG set {found_svgs} != {sorted(WIDE_LOCKUPS)}")
     svg_dims: dict[str, tuple[float, float]] = {}
