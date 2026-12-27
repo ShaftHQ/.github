@@ -796,6 +796,219 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                 td.cleanup()
                 self.assertTrue(any(rel in e for e in errs), errs)
 
+    # --- Issue #8: residual P3 hardening ---
+    def test_issue8_1_external_url_percent20_and_protocol_relative_no_false_positive(self) -> None:
+        ok_snippets = [
+            "https://example.com/my%20dir/assets/logo.svg",
+            "[ext](https://example.com/foo%20bar/profile/assets/demo.svg)",
+            "[ext](//example.com/foo/assets/logo.svg)",
+            "[ext](//example.com/my%20dir/assets/logo.svg)",
+            '<img src="//example.com/assets/demo.svg" alt="ok">',
+            "https:%2F%2Fexample.com/my%20dir/assets/logo.svg",
+            "//example.xn--p1ai/my%20dir/assets/logo.svg",
+            "//127.0.0.1/my%20dir/assets/logo.svg",
+        ]
+        for sn in ok_snippets:
+            with self.subTest(ok=sn):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertEqual(errs, [], errs)
+
+        bad_cases = [
+            ('<img src="foo%20bar/assets/missing.svg" alt="x">', "broken or escaped"),
+            ('<img src="//profile/assets/missing.svg" alt="x">', "broken or escaped"),
+            ('<img src="foo/https://example.com/assets/missing.svg" alt="x">', "broken or escaped"),
+            ("//raw.githubusercontent.com/ShaftHQ/.github/dev/profile/assets/shaft-lockup-light.svg", "non-main ref"),
+        ]
+        for sn, needle in bad_cases:
+            with self.subTest(bad=sn):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any(needle in e for e in errs), errs)
+
+    def test_issue8_2_extract_svg_name_percent20_srcset_ratio_mismatch_rejected(self) -> None:
+        self.assertIsNone(mod._extract_svg_name_from_ref("//example.com/profile/assets/automatest-lockup-light.svg"))
+        self.assertEqual(
+            mod._extract_svg_name_from_ref("foo%20bar/profile/assets/shaft-lockup-light.svg"),
+            "shaft-lockup-light.svg",
+        )
+        cases = [
+            'srcset="foo%20bar/profile/assets/automatest-lockup-light.svg 2x" width="449" height="100">',
+            'srcset="foo%2520bar/profile/assets/automatest-lockup-light.svg 2x" width="449" height="100">',
+            'srcset="foo%20bar/profile%2fassets%2fautomatest-lockup-light.svg 2x" width="449" height="100">',
+            'srcset="foo%20bar/../profile/assets/automatest-lockup-light.svg?v=1 2x" width="449" height="100">',
+        ]
+        for repl in cases:
+            with self.subTest(repl=repl):
+                td, root = self._copy_repo()
+                self._mutate(
+                    root,
+                    "profile/README.md",
+                    lambda s, r=repl: s.replace('width="449" height="100">', r, 1),
+                )
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("ratio" in e for e in errs), errs)
+
+    def test_issue8_3_shields_escapes_nested_url_unbalanced_paren_and_suffixes(self) -> None:
+        import time
+
+        t0 = time.monotonic()
+        urls = mod._extract_shields_urls("https://img.shields.io/(" * 5000)
+        self.assertEqual(len(urls), 5000)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        bad_snippets = [
+            r"![b](https://img.shields.io/badge/a-b-00796B\))",
+            r"![b](https://img.shields.io/badge/a-b-00796B\\))",
+            r"![b](https://img.shields.io/badge/a-b-00796B\)",
+            r"![b](https://img.shields.io/badge/a-b-00796B\\)",
+            r"![b](https://img.shields.io/badge/a-b-blue?color=00796B\))",
+            r"![b](https://img.shields.io/badge/a-b-blue?color=00796B\\))",
+            "![b](https://img.shields.io/badge/a-b-blue?url=https://img.shields.io/badge/c-d-00796B)",
+            "![b](https://img.shields.io/badge/a-b-blue?url=https://img.shields.io/badge/c-d-00796B&style=flat)",
+            "![b](https://img.shields.io/endpoint?url=https%3A%2F%2Fimg.shields.io%2Fbadge%2Fc-d-00796B)",
+            "![b](https://img.shields.io/endpoint?url=https://img.shields.io/badge/c-d-blue?color=00796B)",
+            "![a](https://img.shields.io/badge/a-(x-blue)![b](https://img.shields.io/badge/c-d-00796B)",
+            "![a](https://img.shields.io/badge/a-(x-00796B)![b](https://img.shields.io/badge/c-d-blue)",
+            "![a](https://img.shields.io/badge/a-(x-00796B)[docs](https://docs.automatest.org/)",
+            "![a](https://img.shields.io/badge/a-(x-00796B)[my-docs](https://docs.automatest.org/)",
+            "![a](https://img.shields.io/badge/a-(x-00796B)![b[1]](https://img.shields.io/badge/c-d-blue)",
+            "![a](https://img.shields.io/badge/a-(x-blue?color=00796B)![b[1]](https://img.shields.io/badge/c-d-blue)",
+            "![a](https://img.shields.io/badge/a-(x-00796B)foo(https://img.shields.io/badge/c-d-blue)",
+            "![b](https://img.shields.io/badge/a-(x-00796B)",
+            "![b](https://img.shields.io/badge/a-(x-00796B.svg)",
+            "![b](https://img.shields.io/badge/a-b-blue?color=00796B/)",
+            "![b](https://img.shields.io/badge/a-b-00796B.svg/extra)",
+            "![b](https://img.shields.io/badge/a-b-00796B.svg/extra?style=flat)",
+            "![b](https://img.shields.io/badge/a-b-00796B.svg%2fextra)",
+            "![b](https://img.shields.io/badge/a-b-00796B.svg%2ffoo-bar)",
+            "![b](https://img.shields.io/badge%2fa-b-00796B.svg%2fextra)",
+            "![b](https://img.shields.io/endpoint?"
+            + "&".join(["url=https://img.shields.io/badge/0-0-005596"] * 65)
+            + "&url=https://img.shields.io/badge/bad-b-00796B)",
+            "![b](https://img.shields.io/endpoint?"
+            + "&".join(f"url=https://img.shields.io/badge/n{i}-0-005596" for i in range(66))
+            + ")",
+        ]
+        for sn in bad_snippets:
+            with self.subTest(bad=sn):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("shields badge" in e for e in errs), errs)
+
+        ok_snippets = [
+            "![b](https://img.shields.io/badge/a-b-005596/)",
+            "![b](https://img.shields.io/badge/a-b-005596?url=https://img.shields.io/badge/c-d-00335C)",
+        ]
+        for sn in ok_snippets:
+            with self.subTest(ok=sn):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertEqual(errs, [], errs)
+
+    def test_issue8_4_html5_tab_and_newline_entities_case_sensitive(self) -> None:
+        for non_entity in ("&tab;", "&TAB;", "&newline;", "&NEWLINE;"):
+            self.assertIsNone(mod._TAB_ENTITY_RE.search(non_entity), non_entity)
+        for valid_entity in ("&Tab;", "&NewLine;", "&#xA;", "&#Xa;", "&#xD;", "&#9;"):
+            self.assertIsNotNone(mod._TAB_ENTITY_RE.search(valid_entity), valid_entity)
+
+        td_ok, root_ok = self._copy_repo()
+        self.addCleanup(td_ok.cleanup)
+        self._mutate(root_ok, "profile/README.md", lambda s: s + "\n![b](https://img.shields.io/badge/a-b-00&tab;796B)\n")
+        self.assertEqual(mod.check_repo(root_ok), [])
+
+        for sn in (
+            "![b](https://img.shields.io/badge/a-b-00&Tab;796B)",
+            "![b](https://img.shields.io/badge/a-b-00&#Xa;796B)",
+        ):
+            with self.subTest(sn=sn):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("shields badge" in e for e in errs), errs)
+
+    def test_issue8_5_preexisting_inline_html_zwsp_css_comment_root_and_named_colors(self) -> None:
+        for sn in (
+            "Chaos<span></span>Engine",
+            "Chaos&#x200b;Engine",
+            "Chaos<span>&#x200b;</span>Engine",
+            "Chaos&#x2061;Engine",
+            "Chaos&InvisibleTimes;Engine",
+            "Chaos&#x2063;Engine",
+            "Chaos&#x061c;Engine",
+            "foo/https://ChaosEngine",
+            '<img alt="Chaos&#x200b;Engine" src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg">',
+        ):
+            with self.subTest(pascal=sn):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("ChaosEngine" in e for e in errs), errs)
+
+        for ok_blk in (
+            "<p>Chaos</p><p>Engine</p>",
+            "<center>Chaos</center><center>Engine</center>",
+        ):
+            with self.subTest(ok_blk=ok_blk):
+                td_blk, root_blk = self._copy_repo()
+                self._mutate(root_blk, "profile/README.md", lambda s, x=ok_blk: s + f"\n{x}\n")
+                errs_blk = mod.check_repo(root_blk)
+                td_blk.cleanup()
+                self.assertEqual(errs_blk, [])
+
+        for css_ok in (
+            ":root/*x*/-extra { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
+            ":root .child { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
+        ):
+            with self.subTest(css_ok=css_ok):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/assets/fonts/caliber-duo.css", lambda s, c=css_ok: s + f"\n{c}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertEqual(errs, [], errs)
+
+        for css_dup in (
+            ":root.dark { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
+            ":root/*x*/.dark { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
+            ":root/*x*/[data-theme='dark'] { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
+        ):
+            with self.subTest(css_dup=css_dup):
+                td_dup, root_dup = self._copy_repo()
+                self._mutate(
+                    root_dup,
+                    "profile/assets/fonts/caliber-duo.css",
+                    lambda s, c=css_dup: s + f"\n{c}\n",
+                )
+                errs_dup = mod.check_repo(root_dup)
+                td_dup.cleanup()
+                self.assertTrue(any("--caliber-font-mono" in e for e in errs_dup), errs_dup)
+
+        for sn in (
+            "![b](https://img.shields.io/badge/a-b-darkcyan)",
+            "![b](https://img.shields.io/badge/a-b-blue?color=darkcyan)",
+            "![b](https://img.shields.io/badge/a-b-crimson)",
+            "![b](https://img.shields.io/badge/a-b-blue?color=cyan)",
+            "![b](https://img.shields.io/badge/a-b-firebrick)",
+            "![b](https://img.shields.io/badge/a-b-blue?color=aquamarine)",
+        ):
+            with self.subTest(named=sn):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("shields badge" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()
