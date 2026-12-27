@@ -804,6 +804,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "[ext](//example.com/foo/assets/logo.svg)",
             "[ext](//example.com/my%20dir/assets/logo.svg)",
             '<img src="//example.com/assets/demo.svg" alt="ok">',
+            "https:%2F%2Fexample.com/my%20dir/assets/logo.svg",
+            "//example.xn--p1ai/my%20dir/assets/logo.svg",
+            "//127.0.0.1/my%20dir/assets/logo.svg",
         ]
         for sn in ok_snippets:
             with self.subTest(ok=sn):
@@ -816,6 +819,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         bad_cases = [
             ('<img src="foo%20bar/assets/missing.svg" alt="x">', "broken or escaped"),
             ('<img src="//profile/assets/missing.svg" alt="x">', "broken or escaped"),
+            ('<img src="foo/https://example.com/assets/missing.svg" alt="x">', "broken or escaped"),
             ("//raw.githubusercontent.com/ShaftHQ/.github/dev/profile/assets/shaft-lockup-light.svg", "non-main ref"),
         ]
         for sn, needle in bad_cases:
@@ -834,6 +838,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         )
         cases = [
             'srcset="foo%20bar/profile/assets/automatest-lockup-light.svg 2x" width="449" height="100">',
+            'srcset="foo%2520bar/profile/assets/automatest-lockup-light.svg 2x" width="449" height="100">',
             'srcset="foo%20bar/profile%2fassets%2fautomatest-lockup-light.svg 2x" width="449" height="100">',
             'srcset="foo%20bar/../profile/assets/automatest-lockup-light.svg?v=1 2x" width="449" height="100">',
         ]
@@ -865,15 +870,30 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             r"![b](https://img.shields.io/badge/a-b-blue?color=00796B\))",
             r"![b](https://img.shields.io/badge/a-b-blue?color=00796B\\))",
             "![b](https://img.shields.io/badge/a-b-blue?url=https://img.shields.io/badge/c-d-00796B)",
+            "![b](https://img.shields.io/badge/a-b-blue?url=https://img.shields.io/badge/c-d-00796B&style=flat)",
             "![b](https://img.shields.io/endpoint?url=https%3A%2F%2Fimg.shields.io%2Fbadge%2Fc-d-00796B)",
             "![b](https://img.shields.io/endpoint?url=https://img.shields.io/badge/c-d-blue?color=00796B)",
             "![a](https://img.shields.io/badge/a-(x-blue)![b](https://img.shields.io/badge/c-d-00796B)",
             "![a](https://img.shields.io/badge/a-(x-00796B)![b](https://img.shields.io/badge/c-d-blue)",
+            "![a](https://img.shields.io/badge/a-(x-00796B)[docs](https://docs.automatest.org/)",
+            "![a](https://img.shields.io/badge/a-(x-00796B)[my-docs](https://docs.automatest.org/)",
+            "![a](https://img.shields.io/badge/a-(x-00796B)![b[1]](https://img.shields.io/badge/c-d-blue)",
+            "![a](https://img.shields.io/badge/a-(x-blue?color=00796B)![b[1]](https://img.shields.io/badge/c-d-blue)",
+            "![a](https://img.shields.io/badge/a-(x-00796B)foo(https://img.shields.io/badge/c-d-blue)",
             "![b](https://img.shields.io/badge/a-(x-00796B)",
             "![b](https://img.shields.io/badge/a-(x-00796B.svg)",
             "![b](https://img.shields.io/badge/a-b-blue?color=00796B/)",
             "![b](https://img.shields.io/badge/a-b-00796B.svg/extra)",
             "![b](https://img.shields.io/badge/a-b-00796B.svg/extra?style=flat)",
+            "![b](https://img.shields.io/badge/a-b-00796B.svg%2fextra)",
+            "![b](https://img.shields.io/badge/a-b-00796B.svg%2ffoo-bar)",
+            "![b](https://img.shields.io/badge%2fa-b-00796B.svg%2fextra)",
+            "![b](https://img.shields.io/endpoint?"
+            + "&".join(["url=https://img.shields.io/badge/0-0-005596"] * 65)
+            + "&url=https://img.shields.io/badge/bad-b-00796B)",
+            "![b](https://img.shields.io/endpoint?"
+            + "&".join(f"url=https://img.shields.io/badge/n{i}-0-005596" for i in range(66))
+            + ")",
         ]
         for sn in bad_snippets:
             with self.subTest(bad=sn):
@@ -922,6 +942,11 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "Chaos<span></span>Engine",
             "Chaos&#x200b;Engine",
             "Chaos<span>&#x200b;</span>Engine",
+            "Chaos&#x2061;Engine",
+            "Chaos&InvisibleTimes;Engine",
+            "Chaos&#x2063;Engine",
+            "Chaos&#x061c;Engine",
+            "foo/https://ChaosEngine",
             '<img alt="Chaos&#x200b;Engine" src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg">',
         ):
             with self.subTest(pascal=sn):
@@ -931,10 +956,16 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                 td.cleanup()
                 self.assertTrue(any("ChaosEngine" in e for e in errs), errs)
 
-        td_blk, root_blk = self._copy_repo()
-        self.addCleanup(td_blk.cleanup)
-        self._mutate(root_blk, "profile/README.md", lambda s: s + "\n<p>Chaos</p><p>Engine</p>\n")
-        self.assertEqual(mod.check_repo(root_blk), [])
+        for ok_blk in (
+            "<p>Chaos</p><p>Engine</p>",
+            "<center>Chaos</center><center>Engine</center>",
+        ):
+            with self.subTest(ok_blk=ok_blk):
+                td_blk, root_blk = self._copy_repo()
+                self._mutate(root_blk, "profile/README.md", lambda s, x=ok_blk: s + f"\n{x}\n")
+                errs_blk = mod.check_repo(root_blk)
+                td_blk.cleanup()
+                self.assertEqual(errs_blk, [])
 
         for css_ok in (
             ":root/*x*/-extra { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
@@ -947,20 +978,29 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                 td.cleanup()
                 self.assertEqual(errs, [], errs)
 
-        td_dup, root_dup = self._copy_repo()
-        self.addCleanup(td_dup.cleanup)
-        self._mutate(
-            root_dup,
-            "profile/assets/fonts/caliber-duo.css",
-            lambda s: s + "\n:root.dark { --caliber-font-mono: 'IBM Plex Mono', monospace; }\n",
-        )
-        self.assertTrue(any("--caliber-font-mono" in e for e in mod.check_repo(root_dup)))
+        for css_dup in (
+            ":root.dark { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
+            ":root/*x*/.dark { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
+            ":root/*x*/[data-theme='dark'] { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
+        ):
+            with self.subTest(css_dup=css_dup):
+                td_dup, root_dup = self._copy_repo()
+                self._mutate(
+                    root_dup,
+                    "profile/assets/fonts/caliber-duo.css",
+                    lambda s, c=css_dup: s + f"\n{c}\n",
+                )
+                errs_dup = mod.check_repo(root_dup)
+                td_dup.cleanup()
+                self.assertTrue(any("--caliber-font-mono" in e for e in errs_dup), errs_dup)
 
         for sn in (
             "![b](https://img.shields.io/badge/a-b-darkcyan)",
             "![b](https://img.shields.io/badge/a-b-blue?color=darkcyan)",
             "![b](https://img.shields.io/badge/a-b-crimson)",
             "![b](https://img.shields.io/badge/a-b-blue?color=cyan)",
+            "![b](https://img.shields.io/badge/a-b-firebrick)",
+            "![b](https://img.shields.io/badge/a-b-blue?color=aquamarine)",
         ):
             with self.subTest(named=sn):
                 td, root = self._copy_repo()

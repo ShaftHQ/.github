@@ -11,6 +11,7 @@ import math
 import re
 import struct
 import sys
+import unicodedata
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -34,8 +35,13 @@ BANNED_BADGE_NAMES = frozenset({
     "turquoise",
     "darkturquoise",
     "mediumturquoise",
+    "paleturquoise",
     "lightseagreen",
+    "mediumaquamarine",
+    "aquamarine",
+    "cadetblue",
     "crimson",
+    "firebrick",
 })
 BANNED_CSS_HEXES = BANNED_LEGACY_HEXES | frozenset({"#526378", "#C4162A"})
 
@@ -140,7 +146,7 @@ _RAW_ASSET_URL_RE = re.compile(
     re.I,
 )
 _LOCAL_ASSET_RE = re.compile(
-    r"(?:^|[\s(\"'=,`<])(?:/|[A-Za-z0-9._+%~-]+/)*(?:profile/)?assets/([A-Za-z0-9._/%-]+)",
+    r"(?:^|[\s(\"'=,`<])(?:(?:/+|[A-Za-z0-9._+%~-]+/+)(?:[A-Za-z0-9._+%~:-]+/+)*)?(?:profile/)?assets/([A-Za-z0-9._/%-]+)",
     re.I,
 )
 _STALE_EXT_LOCKUP_RE = re.compile(
@@ -150,10 +156,15 @@ _STALE_EXT_LOCKUP_RE = re.compile(
 )
 _MD_URL_RE = re.compile(r"https?://[^\s\"'<>)]+", re.I)
 _EXT_URL_RE = re.compile(
-    r"(?:https?://|(?:(?<=^)|(?<=[\s(\"'=,`<]))//(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\.?(?::\d+)?/)[^\s\"'<>)]*",
+    r"(?:(?<=^)|(?<=[\s(\"'=,`<]))"
+    r"(?:https?:(?://|%2f%2f)|//(?:(?:[A-Za-z0-9-]+\.)+(?:[A-Za-z]{2,}|xn--[A-Za-z0-9-]{2,})|(?:\d{1,3}\.){3}\d{1,3})\.?(?::\d+)?/)"
+    r"[^\s\"'<>)]*",
     re.I,
 )
-_INVISIBLE_FORMAT_RE = re.compile(r"[\u00ad\u034f\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
+
+
+def _strip_invisible_format(s: str) -> str:
+    return "".join(ch for ch in s if unicodedata.category(ch) != "Cf" and ch not in ("\u034f", "\u180e"))
 _POS_INT_RE = re.compile(r"^[1-9]\d*$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX_BOUNDARY_CACHE: dict[str, re.Pattern[str]] = {}
@@ -258,7 +269,10 @@ def _strip_css_comments(raw: str) -> tuple[str, list[str]]:
         if in_comment:
             if ch == "*" and nxt == "/":
                 in_comment = False
-                out.append(" ")
+                after_ch = raw[i + 2] if i + 2 < n else ""
+                prev_ch = out[-1] if out else ""
+                if not (after_ch in ".#[:,){};" and not (after_ch == "." and prev_ch.isdigit())):
+                    out.append(" ")
                 i += 2
             else:
                 i += 1
@@ -1426,7 +1440,7 @@ def _unquote_stable(raw: str) -> str:
 
 class _ProseExtractor(HTMLParser):
     _BLOCK_TAGS = frozenset({
-        "address", "article", "aside", "blockquote", "br", "dd", "details", "div",
+        "address", "article", "aside", "blockquote", "br", "center", "dd", "details", "div",
         "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2",
         "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "nav", "ol", "p",
         "pre", "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead",
@@ -1512,7 +1526,16 @@ def _extract_shields_urls(s: str) -> list[str]:
         last_end = i
         url_part = s[m.start():i - 1] if broke_before_next else s[m.start():i]
         if broke_before_next and url_part.endswith("]"):
-            open_b = url_part.rfind("[")
+            b_depth = 0
+            open_b = -1
+            for j in range(len(url_part) - 1, -1, -1):
+                if url_part[j] == "]":
+                    b_depth += 1
+                elif url_part[j] == "[":
+                    b_depth -= 1
+                    if b_depth == 0:
+                        open_b = j
+                        break
             if open_b != -1:
                 cut = open_b - 1 if open_b > 0 and url_part[open_b - 1] == "!" else open_b
                 url_part = url_part[:cut]
@@ -1521,13 +1544,16 @@ def _extract_shields_urls(s: str) -> list[str]:
 
 
 def _trim_badge_token_trailers(t: str) -> str:
-    prev = None
-    while t and t != prev:
-        prev = t
-        t = t.rstrip("/\\").strip()
-        while t.endswith(")") and t.count(")") > t.count("("):
-            t = t[:-1].strip()
-    return t
+    depth = 0
+    for idx, ch in enumerate(t):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                t = t[:idx]
+                break
+            depth -= 1
+    return t.rstrip("/\\").strip()
 
 
 def _check_badge_token(tok: str) -> str | None:
@@ -1563,42 +1589,61 @@ def _check_badge_token(tok: str) -> str | None:
 
 def _check_shields_url(url: str) -> list[str]:
     errors: list[str] = []
-    queue: list[str] = [url]
+    init_clean = re.sub(r"[\t\r\n]+", "", html.unescape(url))
+    queue: list[str] = [init_clean]
+    queued: set[str] = {init_clean}
     seen: set[str] = set()
     max_urls = 64
-    while queue and len(seen) < max_urls:
-        cur = queue.pop(0)
-        clean = re.sub(r"[\t\r\n]+", "", html.unescape(cur))
+    limit_hit = False
+    while queue:
+        clean = queue.pop(0)
         if clean in seen:
             continue
         seen.add(clean)
         sp = urlsplit(clean)
-        raw_segs = [seg for seg in sp.path.replace("\\", "/").split("/") if seg]
         cand_segs: list[str] = []
-        for idx, seg in enumerate(raw_segs):
-            if seg.lower() == "badge" and idx + 1 < len(raw_segs):
-                cand_segs.append(raw_segs[idx + 1])
-        if raw_segs:
-            cand_segs.append(raw_segs[-1])
+        seen_raw_segs: set[str] = set()
+        for path_src in (sp.path, _unquote_stable(sp.path)):
+            segs = [seg for seg in path_src.replace("\\", "/").split("/") if seg]
+            for idx, seg in enumerate(segs):
+                if seg.lower() == "badge" and idx + 1 < len(segs):
+                    s_cand = segs[idx + 1]
+                    if s_cand not in seen_raw_segs:
+                        seen_raw_segs.add(s_cand)
+                        cand_segs.append(s_cand)
+            if segs and segs[-1] not in seen_raw_segs:
+                seen_raw_segs.add(segs[-1])
+                cand_segs.append(segs[-1])
         seen_tails: set[str] = set()
         for raw_seg in cand_segs:
             seg_unq = _unquote_stable(raw_seg)
-            seg_trimmed = _trim_badge_token_trailers(seg_unq)
-            seg_no_ext = re.sub(r"\.(?:svg|png|json|gif)$", "", seg_trimmed, flags=re.I)
-            for seg_cand in (seg_no_ext, seg_unq):
-                if "-" in seg_cand:
-                    tail = seg_cand.rsplit("-", 1)[-1]
-                    tail_norm = re.sub(
-                        r"\.(?:svg|png|json|gif)$",
-                        "",
-                        _trim_badge_token_trailers(tail),
-                        flags=re.I,
-                    )
-                    if tail_norm not in seen_tails:
-                        seen_tails.add(tail_norm)
-                        bad = _check_badge_token(tail_norm)
-                        if bad:
-                            errors.append(f"profile/README.md: shields badge uses {bad}")
+            seg_variants: list[str] = [seg_unq]
+            if ")" in seg_unq:
+                splits_added = 0
+                for p_idx, ch in enumerate(seg_unq):
+                    if ch == ")" and p_idx + 1 < len(seg_unq) and seg_unq[p_idx + 1] != ")":
+                        seg_variants.append(seg_unq[:p_idx])
+                        seg_variants.append(seg_unq[: p_idx + 1])
+                        splits_added += 1
+                        if splits_added >= 16:
+                            break
+            for sv in seg_variants:
+                sv_trimmed = _trim_badge_token_trailers(sv)
+                sv_no_ext = re.sub(r"\.(?:svg|png|json|gif)$", "", sv_trimmed, flags=re.I)
+                for seg_cand in (sv_no_ext, sv):
+                    if "-" in seg_cand:
+                        tail = seg_cand.rsplit("-", 1)[-1]
+                        tail_norm = re.sub(
+                            r"\.(?:svg|png|json|gif)$",
+                            "",
+                            _trim_badge_token_trailers(tail),
+                            flags=re.I,
+                        )
+                        if tail_norm not in seen_tails:
+                            seen_tails.add(tail_norm)
+                            bad = _check_badge_token(tail_norm)
+                            if bad:
+                                errors.append(f"profile/README.md: shields badge uses {bad}")
         path_unq = _unquote_stable(sp.path).replace("\\", "/")
         path_no_ext = re.sub(r"\.(?:svg|png|json|gif)$", "", path_unq.rstrip("/"), flags=re.I).rstrip("/")
         for m in re.finditer(r"(?:#|%23)([0-9a-fA-F]{3,8})(?![0-9a-fA-F])", path_no_ext, re.I):
@@ -1616,8 +1661,16 @@ def _check_shields_url(url: str) -> list[str]:
                 for cand_q in (qv, _unquote_stable(qv)):
                     if _SHIELDS_HOST_RE.search(cand_q):
                         for nested in _extract_shields_urls(cand_q):
-                            if nested not in seen and len(seen) + len(queue) < max_urls:
-                                queue.append(nested)
+                            nested_clean = re.sub(r"[\t\r\n]+", "", html.unescape(nested))
+                            if nested_clean in queued:
+                                continue
+                            if len(queued) >= max_urls:
+                                if not limit_hit:
+                                    limit_hit = True
+                                    errors.append(f"profile/README.md: shields badge exceeds nested URL limit ({max_urls})")
+                                continue
+                            queued.add(nested_clean)
+                            queue.append(nested_clean)
     return errors
 
 
@@ -1672,11 +1725,11 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
     for name in REQUIRED_TITLE_CASE:
         if name not in stripped_html:
             errors.append(f"profile/README.md: missing Space-Separated Title Case name {name!r}")
-    prose = _INVISIBLE_FORMAT_RE.sub("", _EXT_URL_RE.sub("", html.unescape(stripped_html)))
+    prose = _strip_invisible_format(_EXT_URL_RE.sub("", html.unescape(stripped_html)))
     prose_ext = _ProseExtractor()
     prose_ext.feed(_EXT_URL_RE.sub("", stripped_html))
     prose_ext.close()
-    prose_plain = _INVISIBLE_FORMAT_RE.sub("", "".join(prose_ext.parts))
+    prose_plain = _strip_invisible_format("".join(prose_ext.parts))
     for bad in FORBIDDEN_PASCAL_CASE:
         if bad in prose or bad in prose_plain:
             errors.append(f"profile/README.md: legacy PascalCase product name {bad!r}")
