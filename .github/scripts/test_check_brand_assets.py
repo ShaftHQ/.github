@@ -650,6 +650,112 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                 self.assertTrue(any("shields badge" in e for e in errs), errs)
         self.assertIsNotNone(mod._check_badge_token("rgb"))
 
+    # --- PDCA-3 RSI-SHQ-PDCA2 (8 residual Adv R2 P3 checks) ---
+    def test_p3_1_dark_white_tile_multi_token_and_parse_error_rejected(self) -> None:
+        for bad_fill in ("bogus #FFFFFF", "#FFFFFF bogus", "#FFFFFF #000000", "rgb(255, 255, 255 / 1)"):
+            with self.subTest(bad_fill=bad_fill):
+                td, root = self._copy_repo()
+                self._mutate(
+                    root,
+                    "profile/assets/shaft-lockup-dark.svg",
+                    lambda s, bf=bad_fill: s.replace('fill="#FFFFFF" stroke=', f'fill="{bf}" stroke=', 1),
+                )
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("white emblem tile" in e for e in errs), errs)
+
+    def test_p3_2_raw_url_unq_and_local_asset_prefix_segments_rejected(self) -> None:
+        snippets = [
+            "https://github.com/ShaftHQ/.github/%62lob/dev/profile/assets/shaft-lockup-light.svg",
+            "https://raw.githubusercontent.com/ShaftHQ/.github/dev%2fprofile%2fassets%2fshaft-lockup-light.svg",
+            '<img src="foo/../profile/assets/missing.svg" alt="x">',
+            '<img src="foo/assets/missing.svg" alt="x">',
+        ]
+        for sn in snippets:
+            with self.subTest(sn=sn):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(errs, f"expected rejection for {sn}")
+
+    def test_p3_3_picture_img_srcset_ratio_mismatch_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/README.md",
+            lambda s: s.replace(
+                'width="449" height="100">',
+                'srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-light.svg 2x" width="449" height="100">',
+                1,
+            ),
+        )
+        errs = mod.check_repo(root)
+        self.assertTrue(any("ratio" in e for e in errs), errs)
+
+    def test_p3_4_forbidden_pascal_case_html_entity_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(root, "profile/README.md", lambda s: s + "\nChaos&#x45;ngine\n")
+        errs = mod.check_repo(root)
+        self.assertTrue(any("ChaosEngine" in e for e in errs), errs)
+
+    def test_p3_5_shields_edge_cases_rejected(self) -> None:
+        snippets = [
+            "![b](https://img.shields.io/badge/a-(x(y))-00796B)",
+            "![b](https://img.shields.io./badge/a-b-00796B)",
+            "![b](https://img.shields.io/badge/a-b-00796B/)",
+            "![b](https://img.shields.io/badge/a-b-00796B.svg/)",
+            "![b](https://img.shields.io/badge/a-b-&#x9;00796B)",
+            "![b](ht&#x9;tps://img.shields.io/badge/a-b-00796B)",
+            '<img src="https://img.shields.io/badge/a-b-blue?color=00&Tab;796B" alt="x">',
+            "![b](https://img.shields.io/badge/a-b-teal)",
+            "![b](https://img.shields.io/badge/a-b-blue?color=teal)",
+            "![b](https://img.shields.io/badge/a-b-blue?logoColor=TEAL)",
+        ]
+        for sn in snippets:
+            with self.subTest(sn=sn):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("shields badge" in e for e in errs), errs)
+
+    def test_p3_6_css_root_extra_not_counted_as_root(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(
+            root,
+            "profile/assets/fonts/caliber-duo.css",
+            lambda s: s + "\n:root-extra { --caliber-font-mono: 'IBM Plex Mono', monospace; }\n",
+        )
+        self.assertEqual(mod.check_repo(root), [])
+
+    def test_p3_7_mixed_comma_and_slash_rgb_rejected(self) -> None:
+        for bad in (
+            "rgb(0, 85, 150 / 0.5)",
+            "rgba(0 85 150, 0.5)",
+            "rgb(0 85 150 0.5)",
+            "rgb(0, 85 / 150, 0.5)",
+        ):
+            with self.subTest(bad=bad):
+                cols, errs = mod._normalize_colors_with_alpha(bad)
+                self.assertEqual(cols, [])
+                self.assertTrue(errs, f"expected parse error for {bad}")
+        cols_ok, errs_ok = mod._normalize_colors_with_alpha("rgb(0 85 150 / 0.5)")
+        self.assertEqual(errs_ok, [])
+        self.assertEqual(cols_ok, [("#005596", 0.5)])
+
+    def test_p3_8_nested_non_symlink_extra_svg_rejected(self) -> None:
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        sub = root / "profile" / "assets" / "sub"
+        sub.mkdir()
+        (sub / "rogue.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>', encoding="utf-8")
+        errs = mod.check_repo(root)
+        self.assertTrue(any("sub/rogue.svg" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()
