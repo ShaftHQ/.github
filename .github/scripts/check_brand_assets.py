@@ -92,7 +92,10 @@ _SVG_COLOR_ATTRS = (
     "fill", "stroke", "stop-color", "flood-color", "lighting-color",
     "color", "solid-color", "background", "background-color",
 )
-_SVG_FORBIDDEN_STYLE_PROPS = frozenset({"transform", "d", "clip-path", "mask"})
+_SVG_ALLOWED_STYLE_PROPS = frozenset(_SVG_COLOR_ATTRS) | frozenset({
+    "opacity", "fill-opacity", "stroke-opacity", "stroke-width", "fill-rule", "clip-rule",
+    "display", "visibility", "width", "height", "x", "y", "cx", "cy", "r", "rx", "ry",
+})
 _ALLOWED_FF_PROPS = frozenset({"font-family", "font-weight", "font-style", "font-display", "src"})
 _SVG_FORBIDDEN_URI_RE = re.compile(
     r"(?:javascript:|vbscript:|data:|file:|ftp:|https?:|//|\burl\s*\(|\bexpression\s*\(|\\)",
@@ -116,7 +119,7 @@ _HEX_RE = re.compile(r"#([0-9a-fA-F]{3,8})(?![0-9a-fA-F])")
 _FUNC_COLOR_RE = re.compile(r"\b(rgba?|hsla?)\s*\(([^)]*)\)", re.I)
 _FUNC_COLOR_HEAD_RE = re.compile(r"\b(?:rgba?|hsla?)\s*\(", re.I)
 _SHIELDS_URL_RE = re.compile(
-    r"(?:https?:)?//(?:www\.)?img\.shields\.io/(?:[^\s\"'<>()]|\([^)\s\"'<>]*\))*",
+    r"(?:https?:)?//(?:www\.)?img\.shields\.io/(?:[^\s\"'<>()]|\([^)\"'<>]*\))*",
     re.I,
 )
 _BADGE_COLOR_PARAMS = frozenset({"color", "labelcolor", "colora", "colorb", "logocolor"})
@@ -156,15 +159,18 @@ class _CssBlock:
 def _mul(m1: Matrix, m2: Matrix) -> Matrix:
     a1, b1, c1, d1, e1, f1 = m1
     a2, b2, c2, d2, e2, f2 = m2
-    return (
+    res = (
         a1 * a2 + c1 * b2, b1 * a2 + d1 * b2,
         a1 * c2 + c1 * d2, b1 * c2 + d1 * d2,
         a1 * e2 + c1 * f2 + e1, b1 * e2 + d1 * f2 + f1,
     )
+    if not all(math.isfinite(x) for x in res):
+        raise ValueError("non-finite transform matrix product")
+    return res
 
 
 def _apply(m: Matrix, x: float, y: float) -> tuple[float, float]:
-    return (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+    return (_finite(m[0] * x + m[2] * y + m[4], "transform x"), _finite(m[1] * x + m[3] * y + m[5], "transform y"))
 
 
 def _finite(val: float, ctx: str) -> float:
@@ -211,8 +217,10 @@ def _parse_transform(tf: str) -> Matrix:
         pos = m.end()
         while pos < len(s) and s[pos] in " \t\r\n,":
             pos += 1
+    if not all(math.isfinite(x) for x in mat):
+        raise ValueError(f"non-finite transform matrix: {tf!r}")
     det = mat[0] * mat[3] - mat[1] * mat[2]
-    if abs(det) == 0.0:
+    if not math.isfinite(det) or abs(det) == 0.0:
         raise ValueError(f"degenerate transform matrix: {tf!r}")
     return mat
 
@@ -483,33 +491,33 @@ def _normalize_colors_with_alpha(val: str) -> tuple[list[tuple[str, float]], lis
             alpha = 1.0
             if len(parts) == 4:
                 ap = parts[3]
-                alpha = _parse_num(ap[:-1]) / 100.0 if ap.endswith("%") else _parse_num(ap)
+                alpha = _finite(_parse_num(ap[:-1]) / 100.0 if ap.endswith("%") else _parse_num(ap), ap)
             if kind.startswith("rgb"):
                 rgb = [
-                    round(_parse_num(p[:-1]) * 2.55) if p.endswith("%") else round(_parse_num(p))
+                    round(_finite(_parse_num(p[:-1]) * 2.55, p)) if p.endswith("%") else round(_finite(_parse_num(p), p))
                     for p in parts[:3]
                 ]
                 r, g, b = (max(0, min(255, c)) for c in rgb)
             else:
                 hp = parts[0].strip().lower()
                 if hp.endswith("turn"):
-                    h_raw = _parse_num(hp[:-4]) * 360.0
+                    h_raw = _finite(_parse_num(hp[:-4]) * 360.0, hp)
                 elif hp.endswith("grad"):
-                    h_raw = _parse_num(hp[:-4]) * 0.9
+                    h_raw = _finite(_parse_num(hp[:-4]) * 0.9, hp)
                 elif hp.endswith("rad"):
-                    h_raw = math.degrees(_parse_num(hp[:-3]))
+                    h_raw = _finite(math.degrees(_parse_num(hp[:-3])), hp)
                 elif hp.endswith("deg"):
-                    h_raw = _parse_num(hp[:-3])
+                    h_raw = _finite(_parse_num(hp[:-3]), hp)
                 else:
-                    h_raw = _parse_num(hp)
+                    h_raw = _finite(_parse_num(hp), hp)
                 if not parts[1].endswith("%") or not parts[2].endswith("%"):
                     raise ValueError("hsl saturation/lightness must use %")
-                hue = (h_raw % 360.0) / 360.0
-                sat = _parse_num(parts[1][:-1]) / 100.0
-                lig = _parse_num(parts[2][:-1]) / 100.0
+                hue = _finite((h_raw % 360.0) / 360.0, hp)
+                sat = _finite(_parse_num(parts[1][:-1]) / 100.0, parts[1])
+                lig = _finite(_parse_num(parts[2][:-1]) / 100.0, parts[2])
                 rf, gf, bf = colorsys.hls_to_rgb(hue, max(0.0, min(1.0, lig)), max(0.0, min(1.0, sat)))
-                r, g, b = (round(rf * 255), round(gf * 255), round(bf * 255))
-        except ValueError:
+                r, g, b = (round(_finite(rf * 255, "hsl r")), round(_finite(gf * 255, "hsl g")), round(_finite(bf * 255, "hsl b")))
+        except (ValueError, OverflowError):
             errors.append(f"invalid color {m.group(0)!r}")
             continue
         found.append((f"#{r:02X}{g:02X}{b:02X}", max(0.0, min(1.0, alpha))))
@@ -717,9 +725,15 @@ def _shape_bbox(node: ET.Element, st: dict[str, str], mat: Matrix) -> tuple[floa
 
 
 def _pad_bbox(bbox: tuple[float, float, float, float], sw: float, mat: Matrix) -> tuple[float, float, float, float]:
-    pad_x = (sw * math.hypot(mat[0], mat[2])) / 2.0
-    pad_y = (sw * math.hypot(mat[1], mat[3])) / 2.0
-    return bbox[0] - pad_x, bbox[1] - pad_y, bbox[2] + pad_x, bbox[3] + pad_y
+    bx0, by0, bx1, by1 = (_finite(v, "bbox") for v in bbox)
+    pad_x = _finite((_finite(sw, "stroke-width") * _finite(math.hypot(mat[0], mat[2]), "scale_x")) / 2.0, "pad_x")
+    pad_y = _finite((_finite(sw, "stroke-width") * _finite(math.hypot(mat[1], mat[3]), "scale_y")) / 2.0, "pad_y")
+    return (
+        _finite(bx0 - pad_x, "bbox x0"),
+        _finite(by0 - pad_y, "bbox y0"),
+        _finite(bx1 + pad_x, "bbox x1"),
+        _finite(by1 + pad_y, "bbox y1"),
+    )
 
 
 def _is_hidden_or_translucent(st: dict[str, str], attrib: dict[str, str]) -> bool:
@@ -854,8 +868,8 @@ def _check_svg(label: str, raw_bytes: bytes, product: str, expected_aria: str, i
                     elif product == "automatest" and hx == "#526378":
                         errors.append(f"{label}: automatest SVG must not contain {hx}")
         for k, v in st_pairs:
-            if k in _SVG_FORBIDDEN_STYLE_PROPS:
-                errors.append(f"{label}: forbidden SVG style property {k!r}")
+            if k not in _SVG_ALLOWED_STYLE_PROPS:
+                errors.append(f"{label}: forbidden/unsupported SVG style property {k!r}")
             if k in _SVG_COLOR_ATTRS:
                 _check_svg_color_list(label, v, product, errors)
             elif k in ("width", "height", "stroke-width", "r", "rx", "ry"):
@@ -1385,6 +1399,8 @@ def _check_badge_token(tok: str) -> str | None:
         else:
             return f"invalid hex color #{h}"
         return None
+    if re.fullmatch(r"(?:rgba?|hsla?)", t, re.I):
+        return f"incomplete/invalid color function {t!r}"
     cols, errs = _normalize_colors_with_alpha(t)
     if errs:
         return f"invalid color token {t!r}"
@@ -1444,7 +1460,18 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
             if err_msg not in errors:
                 errors.append(err_msg)
     seen_shields: set[str] = set()
-    for url in _SHIELDS_URL_RE.findall(text) + _SHIELDS_URL_RE.findall(unesc):
+    shields_candidates = list(_SHIELDS_URL_RE.findall(text)) + list(_SHIELDS_URL_RE.findall(unesc))
+    for am in re.finditer(r"""\b(?:src|href|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)')""", unesc, re.I):
+        aval = am.group(1) if am.group(1) is not None else am.group(2)
+        if "img.shields.io" in aval.lower():
+            shields_candidates.extend(
+                c.strip().split()[0] if am.group(0).lower().startswith("srcset") else c.strip()
+                for c in (aval.split(",") if am.group(0).lower().startswith("srcset") else [aval])
+                if "img.shields.io" in c.lower()
+            )
+    for lm in re.finditer(r"<((?:https?:)?//(?:www\.)?img\.shields\.io/[^>]*)>", unesc, re.I):
+        shields_candidates.append(lm.group(1).strip())
+    for url in shields_candidates:
         if url not in seen_shields:
             seen_shields.add(url)
             errors.extend(_check_shields_url(url))
@@ -1485,7 +1512,7 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
         for img in imgs:
             w_s = img.get("width", "").strip()
             h_s = img.get("height", "").strip()
-            if not _POS_INT_RE.match(w_s) or not _POS_INT_RE.match(h_s):
+            if not _POS_INT_RE.match(w_s) or not _POS_INT_RE.match(h_s) or len(w_s) > 9 or len(h_s) > 9:
                 errors.append(f"profile/README.md: <picture> <img> must have positive integer width/height, got {w_s!r}x{h_s!r}")
                 continue
             iw, ih = int(w_s), int(h_s)

@@ -574,6 +574,82 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         self.assertEqual(errs_turn, [])
         self.assertTrue(cols_turn)
 
+    # --- Adv R2 P2 class closures ---
+    def test_r2_rgb_and_hsl_numeric_overflow_rejected_no_crash(self) -> None:
+        for bad in ("rgb(1e308%, 0%, 0%)", "hsl(1e308rad, 50%, 50%)"):
+            with self.subTest(bad=bad):
+                cols, errs = mod._normalize_colors_with_alpha(bad)
+                self.assertEqual(cols, [])
+                self.assertTrue(errs, f"expected parse error for {bad}")
+        td, root = self._copy_repo()
+        self.addCleanup(td.cleanup)
+        self._mutate(root, "profile/README.md", lambda s: s + "\nrgb(1e308%, 0%, 0%)\n")
+        self.assertTrue(any("invalid color" in e for e in mod.check_repo(root)))
+
+    def test_r2_picture_huge_dimensions_rejected_no_crash(self) -> None:
+        for huge in ("9" * 400, "9" * 5000):
+            with self.subTest(digits=len(huge)):
+                td, root = self._copy_repo()
+                self._mutate(
+                    root,
+                    "profile/README.md",
+                    lambda s, h=huge: s.replace('width="449"', f'width="{h}"'),
+                )
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("positive integer" in e for e in errs), errs)
+
+    def test_r2_non_finite_transform_overflow_rejected(self) -> None:
+        for target, repl in (
+            ('aria-label="SHAFT Engine"', 'aria-label="SHAFT Engine" transform="scale(1e200) scale(1e200)"'),
+            ('fill="#00335C" d=', 'fill="#00335C" transform="scale(1e200) scale(1e200)" d='),
+        ):
+            with self.subTest(target=target):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/assets/shaft-lockup-dark.svg", lambda s, t=target, r=repl: s.replace(t, r, 1))
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("non-finite" in e or "geometry" in e for e in errs), errs)
+
+    def test_r2_css_l2_individual_transform_and_hiding_style_props_rejected(self) -> None:
+        for st in (
+            "translate: 1500px 0px",
+            "rotate: 180deg",
+            "scale: 0",
+            "filter: opacity(0)",
+            "-webkit-clip-path: inset(100%)",
+            "mask-image: linear-gradient(transparent, transparent)",
+            "content-visibility: hidden",
+        ):
+            with self.subTest(st=st):
+                td, root = self._copy_repo()
+                self._mutate(
+                    root,
+                    "profile/assets/shaft-lockup-dark.svg",
+                    lambda s, prop=st: s.replace('fill="#FFFFFF" stroke=', f'fill="#FFFFFF" style="{prop}" stroke=', 1),
+                )
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("style property" in e for e in errs), errs)
+
+    def test_r2_shields_spaced_rgb_hsl_in_html_and_angle_md_rejected(self) -> None:
+        snippets = [
+            '<img src="https://img.shields.io/badge/a-b-blue?color=rgb(196, 22, 42)" alt="x">',
+            '<img src="https://img.shields.io/badge/a-b-blue?color=rgb(0, 121, 107)" alt="x">',
+            '<img src="https://img.shields.io/badge/a-b-rgb(0, 121, 107)" alt="x">',
+            '<img src="https://img.shields.io/badge/a-b-blue?color=hsl(353.1, 79.8%, 42.7%)" alt="x">',
+            '![b](<https://img.shields.io/badge/a-b-blue?color=rgb(0, 121, 107)>)',
+            'https://img.shields.io&#x2f;badge/a-b-blue?color=rgb(196, 22, 42)',
+        ]
+        for sn in snippets:
+            with self.subTest(sn=sn):
+                td, root = self._copy_repo()
+                self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
+                errs = mod.check_repo(root)
+                td.cleanup()
+                self.assertTrue(any("shields badge" in e for e in errs), errs)
+        self.assertIsNotNone(mod._check_badge_token("rgb"))
+
 
 if __name__ == "__main__":
     unittest.main()
