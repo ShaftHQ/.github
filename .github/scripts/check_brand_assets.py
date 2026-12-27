@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import colorsys
 import hashlib
+import html
 import json
 import math
 import re
 import struct
 import sys
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 
 # 33 canonical banned legacy hexes (mirrors AutomatestHQ/.github & automatest-brain).
 BANNED_LEGACY_HEXES = frozenset({
@@ -20,7 +25,8 @@ BANNED_LEGACY_HEXES = frozenset({
     "#7FD8C4", "#4CC2FF", "#8CC8FF", "#7CC4FA", "#F5FDFF", "#DFF5F4", "#0EA5E9", "#14B8A6",
     "#E11D48",
 })
-BANNED_BADGE_HEXES = frozenset({hx.lstrip("#") for hx in BANNED_LEGACY_HEXES} | {"00796B", "526378"})
+BANNED_BADGE_HEXES = frozenset({hx.lstrip("#") for hx in BANNED_LEGACY_HEXES} | {"00796B", "526378", "C4162A"})
+BANNED_CSS_HEXES = BANNED_LEGACY_HEXES | frozenset({"#526378", "#C4162A"})
 
 WIDE_LOCKUP_H = 240.0
 WIDE_LOCKUPS: dict[str, tuple[str, str]] = {
@@ -41,6 +47,22 @@ CALIBER_TTFS_EXPECTED: tuple[str, ...] = (
     "CaliberText-Medium.ttf",
     "CaliberText-Regular.ttf",
 )
+CALIBER_MANIFEST_ENTRIES: frozenset[tuple[str, int, str, str]] = frozenset({
+    ("Caliber Display", 700, "CaliberDisplay-Bold.woff2", "CaliberDisplay-Bold.ttf"),
+    ("Caliber Display", 600, "CaliberDisplay-SemiBold.woff2", "CaliberDisplay-SemiBold.ttf"),
+    ("Caliber Text", 500, "CaliberText-Medium.woff2", "CaliberText-Medium.ttf"),
+    ("Caliber Text", 400, "CaliberText-Regular.woff2", "CaliberText-Regular.ttf"),
+})
+CALIBER_FONT_FACE_TUPLES: frozenset[tuple[str, str, str]] = frozenset({
+    ("Caliber Display", "700", "./CaliberDisplay-Bold.woff2"),
+    ("Caliber Display", "600", "./CaliberDisplay-SemiBold.woff2"),
+    ("Caliber Text", "500", "./CaliberText-Medium.woff2"),
+    ("Caliber Text", "400", "./CaliberText-Regular.woff2"),
+})
+ALLOWED_MONO_FAMILIES = frozenset({
+    "ibm plex mono", "ui-monospace", "sfmono-regular", "menlo", "monaco",
+    "consolas", "liberation mono", "dejavu sans mono", "courier new", "courier", "monospace",
+})
 REQUIRED_TITLE_CASE: tuple[str, ...] = (
     "SHAFT Engine",
     "Automatest",
@@ -65,38 +87,90 @@ _SVG_FORBIDDEN_TAGS = frozenset({
     "animate", "set", "feimage", "animatetransform", "animatemotion",
     "animatecolor", "discard", "a",
 })
-_SVG_FORBIDDEN_URI_RE = re.compile(r"(?:javascript:|vbscript:|data:|https?:|//|\burl\s*\(|\bexpression\s*\()", re.I)
+_SVG_SHAPE_TAGS = frozenset({"rect", "path", "circle", "ellipse", "polygon", "polyline", "line"})
+_SVG_COLOR_ATTRS = (
+    "fill", "stroke", "stop-color", "flood-color", "lighting-color",
+    "color", "solid-color", "background", "background-color",
+)
+_SVG_ALLOWED_STYLE_PROPS = frozenset(_SVG_COLOR_ATTRS) | frozenset({
+    "opacity", "fill-opacity", "stroke-opacity", "stroke-width", "fill-rule", "clip-rule",
+    "display", "visibility", "width", "height", "x", "y", "cx", "cy", "r", "rx", "ry",
+})
+_ALLOWED_FF_PROPS = frozenset({"font-family", "font-weight", "font-style", "font-display", "src"})
+_SVG_FORBIDDEN_URI_RE = re.compile(
+    r"(?:javascript:|vbscript:|data:|file:|ftp:|https?:|//|\burl\s*\(|\bexpression\s*\(|\\)",
+    re.I,
+)
 _NON_XML_PI_RE = re.compile(r"<\?(?!xml(?:\s|\?))", re.I)
-_CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
-_CSS_BAD_RE = re.compile(r"@import|https?:|//|data:|javascript:|expression\s*\(|\\", re.I)
-_CSS_URL_RE = re.compile(r"url\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)\s\"']+))\s*\)", re.I)
-_FONT_FACE_RE = re.compile(r"@font-face\s*\{([^}]*)\}", re.I | re.S)
-_NUM_RE = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
-_PATH_TOKEN_RE = re.compile(rf"[A-Za-z]|{_NUM_RE}")
+_CSS_BAD_RE = re.compile(
+    r"@import|https?:|//|data:|javascript:|vbscript:|file:|ftp:|expression\s*\(|\\",
+    re.I,
+)
+_CSS_URL_RE = re.compile(r"url\s*\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)\s\"']+))\s*\)", re.I)
+_CSS_SRC_RE = re.compile(
+    r"^\s*url\s*\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)\s\"']+))\s*\)\s+format\s*\(\s*(?:\"([^\"]*)\"|'([^']*)'|([^)\s\"']+))\s*\)\s*$",
+    re.I,
+)
+_NUM_STR = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
+_NUM_FULL_RE = re.compile(rf"^{_NUM_STR}$")
+_PATH_TOKEN_RE = re.compile(rf"[A-Za-z]|{_NUM_STR}")
 _TF_OP_RE = re.compile(r"([a-zA-Z]+)\s*\(([^)]*)\)")
-_HEX_RE = re.compile(r"#([0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b")
-_SHIELDS_URL_RE = re.compile(r"https?://img\.shields\.io/(?:badge|static/v1)[^\s\"'<>)]*", re.I)
-_RAW_ASSET_URL_RE = re.compile(r"https://raw\.githubusercontent\.com/ShaftHQ/\.github/([^\s\"')]+)/profile/assets/([A-Za-z0-9._-]+)")
-_LOCAL_ASSET_RE = re.compile(r"(?:^|[\s(\"'=])(?:\./)?(?:profile/)?assets/([A-Za-z0-9._-]+)")
-_STALE_EXT_LOCKUP_RE = re.compile(r"https://raw\.githubusercontent\.com/AutomatestHQ/shaft/[^\s\"')]*shaft-lockup-(?:light|dark)\.svg", re.I)
-_MD_URL_RE = re.compile(r"https?://[^\s\"'<>)]+")
+_HEX_RE = re.compile(r"#([0-9a-fA-F]{3,8})(?![0-9a-fA-F])")
+_FUNC_COLOR_RE = re.compile(r"\b(rgba?|hsla?)\s*\(([^)]*)\)", re.I)
+_FUNC_COLOR_HEAD_RE = re.compile(r"\b(?:rgba?|hsla?)\s*\(", re.I)
+_SHIELDS_URL_RE = re.compile(
+    r"(?:https?:)?//(?:www\.)?img\.shields\.io/(?:[^\s\"'<>()]|\([^)\"'<>]*\))*",
+    re.I,
+)
+_BADGE_COLOR_PARAMS = frozenset({"color", "labelcolor", "colora", "colorb", "logocolor"})
+_RAW_ASSET_URL_RE = re.compile(
+    r"(?:https?:)?//(?:raw\.githubusercontent\.com/ShaftHQ/\.github/|raw\.github\.com/ShaftHQ/\.github/|(?:www\.)?github\.com/ShaftHQ/\.github/(?:raw|blob)/)"
+    r"([^\s\"'<>)?#]+)/profile/assets/([A-Za-z0-9._/%-]+)",
+    re.I,
+)
+_LOCAL_ASSET_RE = re.compile(
+    r"(?:^|[\s(\"'=,])(?:\.\.?/|/)*(?:profile/)?assets/([A-Za-z0-9._/%-]+)",
+    re.I,
+)
+_STALE_EXT_LOCKUP_RE = re.compile(
+    r"(?:https?:)?//(?:raw\.githubusercontent\.com/AutomatestHQ/shaft/|raw\.github\.com/AutomatestHQ/shaft/|(?:www\.)?github\.com/AutomatestHQ/shaft/(?:raw|blob)/)"
+    r"[^\s\"'<>)]*shaft-lockup-(?:light|dark)\.svg",
+    re.I,
+)
+_MD_URL_RE = re.compile(r"https?://[^\s\"'<>)]+", re.I)
+_POS_INT_RE = re.compile(r"^[1-9]\d*$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEX_BOUNDARY_CACHE: dict[str, re.Pattern[str]] = {}
 
 Matrix = tuple[float, float, float, float, float, float]
 IDENTITY: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+_DELIM_OPEN_TO_CLOSE = {"{": "}", "(": ")", "[": "]"}
+_DELIM_CLOSE_TO_OPEN = {"}": "{", ")": "(", "]": "["}
+
+
+@dataclass
+class _CssBlock:
+    prelude: str
+    children: list["_CssBlock"] = field(default_factory=list)
+    decls_raw: list[str] = field(default_factory=list)
+    is_nested: bool = False
 
 
 def _mul(m1: Matrix, m2: Matrix) -> Matrix:
     a1, b1, c1, d1, e1, f1 = m1
     a2, b2, c2, d2, e2, f2 = m2
-    return (
+    res = (
         a1 * a2 + c1 * b2, b1 * a2 + d1 * b2,
         a1 * c2 + c1 * d2, b1 * c2 + d1 * d2,
         a1 * e2 + c1 * f2 + e1, b1 * e2 + d1 * f2 + f1,
     )
+    if not all(math.isfinite(x) for x in res):
+        raise ValueError("non-finite transform matrix product")
+    return res
 
 
 def _apply(m: Matrix, x: float, y: float) -> tuple[float, float]:
-    return (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+    return (_finite(m[0] * x + m[2] * y + m[4], "transform x"), _finite(m[1] * x + m[3] * y + m[5], "transform y"))
 
 
 def _finite(val: float, ctx: str) -> float:
@@ -109,6 +183,8 @@ def _parse_num(raw: str) -> float:
     s = raw.strip().lower()
     if s.endswith("px"):
         s = s[:-2].strip()
+    if not _NUM_FULL_RE.match(s):
+        raise ValueError(f"invalid number: {raw!r}")
     return _finite(float(s), raw)
 
 
@@ -123,83 +199,611 @@ def _parse_transform(tf: str) -> Matrix:
                 raise ValueError(f"unsupported transform syntax: {s!r}")
             break
         op, arg_str = m.group(1).lower(), m.group(2)
-        args = [_finite(float(x), arg_str) for x in re.split(r"[\s,]+", arg_str.strip()) if x]
+        parts = [x for x in re.split(r"[\s,]+", arg_str.strip()) if x]
+        if not parts:
+            raise ValueError(f"empty transform args in {op!r}({arg_str})")
+        args = [_parse_num(x) for x in parts]
         if op == "translate" and len(args) in (1, 2):
             cur = (1.0, 0.0, 0.0, 1.0, args[0], args[1] if len(args) == 2 else 0.0)
         elif op == "scale" and len(args) in (1, 2):
-            cur = (args[0], 0.0, 0.0, args[1] if len(args) == 2 else args[0], 0.0, 0.0)
+            sx = args[0]
+            sy = args[1] if len(args) == 2 else args[0]
+            if sx == 0.0 or sy == 0.0:
+                raise ValueError(f"zero scale transform {op!r}({arg_str})")
+            cur = (sx, 0.0, 0.0, sy, 0.0, 0.0)
         else:
             raise ValueError(f"unsupported transform {op!r}({arg_str})")
         mat = _mul(mat, cur)
         pos = m.end()
         while pos < len(s) and s[pos] in " \t\r\n,":
             pos += 1
+    if not all(math.isfinite(x) for x in mat):
+        raise ValueError(f"non-finite transform matrix: {tf!r}")
+    det = mat[0] * mat[3] - mat[1] * mat[2]
+    if not math.isfinite(det) or abs(det) == 0.0:
+        raise ValueError(f"degenerate transform matrix: {tf!r}")
     return mat
 
 
+def _strip_css_comments(raw: str) -> tuple[str, list[str]]:
+    """Quote-aware CSS comment stripper + strict delimiter-stack validator."""
+    out: list[str] = []
+    errors: list[str] = []
+    stack: list[tuple[str, int]] = []
+    quote: str | None = None
+    quote_start = 0
+    in_comment = False
+    comment_start = 0
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        nxt = raw[i + 1] if i + 1 < n else ""
+        if in_comment:
+            if ch == "*" and nxt == "/":
+                in_comment = False
+                out.append(" ")
+                i += 2
+            else:
+                i += 1
+            continue
+        if quote is not None:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == "\n":
+                errors.append(f"unclosed CSS string started at offset {quote_start}")
+                quote = None
+            elif ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            in_comment = True
+            comment_start = i
+            i += 2
+            continue
+        if ch == "*" and nxt == "/":
+            errors.append(f"unexpected closing CSS comment at offset {i}")
+            out.append("*/")
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            quote_start = i
+            out.append(ch)
+            i += 1
+            continue
+        if ch in _DELIM_OPEN_TO_CLOSE:
+            stack.append((ch, i))
+        elif ch in _DELIM_CLOSE_TO_OPEN:
+            if not stack or stack[-1][0] != _DELIM_CLOSE_TO_OPEN[ch]:
+                errors.append(f"unmatched/mismatched CSS delimiter {ch!r} at offset {i}")
+            else:
+                stack.pop()
+        out.append(ch)
+        i += 1
+    if in_comment:
+        errors.append(f"unclosed CSS comment started at offset {comment_start}")
+    if quote is not None:
+        errors.append(f"unclosed CSS string started at offset {quote_start}")
+    if stack:
+        ch, pos = stack[-1]
+        errors.append(f"unclosed CSS delimiter {ch!r} started at offset {pos}")
+    return "".join(out), errors
+
+
+def _parse_css_tree(css: str) -> tuple[list[_CssBlock], list[str]]:
+    """Iterative delimiter-stack CSS block parser with no depth clamping."""
+    roots: list[_CssBlock] = []
+    block_stack: list[_CssBlock] = []
+    errors: list[str] = []
+    paren_stack: list[str] = []
+    quote: str | None = None
+    buf: list[str] = []
+    i = 0
+    n = len(css)
+    while i < n:
+        ch = css[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(css[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("(", "["):
+            paren_stack.append(ch)
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in (")", "]"):
+            if paren_stack:
+                paren_stack.pop()
+            buf.append(ch)
+            i += 1
+            continue
+        if not paren_stack and ch == "{":
+            prelude = "".join(buf).strip()
+            buf = []
+            if not prelude:
+                errors.append(f"empty CSS prelude before '{{' at offset {i}")
+            blk = _CssBlock(prelude=prelude, is_nested=bool(block_stack))
+            if block_stack:
+                block_stack[-1].children.append(blk)
+            else:
+                roots.append(blk)
+            block_stack.append(blk)
+            i += 1
+            continue
+        if not paren_stack and ch == "}":
+            tail = "".join(buf).strip()
+            buf = []
+            if not block_stack:
+                errors.append(f"unexpected '}}' at offset {i}")
+                i += 1
+                continue
+            cur = block_stack.pop()
+            if tail:
+                cur.decls_raw.append(tail)
+            i += 1
+            continue
+        if not paren_stack and ch == ";":
+            stmt = "".join(buf).strip()
+            buf = []
+            if block_stack:
+                if stmt:
+                    block_stack[-1].decls_raw.append(stmt)
+            elif stmt:
+                errors.append(f"unexpected top-level CSS statement: {stmt!r}")
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    rem = "".join(buf).strip()
+    if rem:
+        errors.append(f"trailing CSS content outside block: {rem!r}")
+    if block_stack:
+        errors.append("unclosed CSS block")
+    return roots, errors
+
+
+def _split_top_level(raw: str, sep: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    stack: list[str] = []
+    quote: str | None = None
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch in _DELIM_OPEN_TO_CLOSE:
+            stack.append(ch)
+            buf.append(ch)
+        elif ch in _DELIM_CLOSE_TO_OPEN:
+            if stack:
+                stack.pop()
+            buf.append(ch)
+        elif ch == sep and not stack:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    parts.append("".join(buf).strip())
+    return parts
+
+
+def _split_decl(decl: str) -> tuple[str, str] | None:
+    parts = _split_top_level(decl, ":")
+    if len(parts) < 2:
+        return None
+    prop = parts[0].strip()
+    val = ":".join(parts[1:]).strip()
+    if not prop or not val:
+        return None
+    return prop, val
+
+
+def _unquote_css_str(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        inner = s[1:-1]
+        if s[0] not in inner:
+            return inner
+    return s
+
+
+def _parse_style(style: str) -> tuple[dict[str, str], list[tuple[str, str]], list[str]]:
+    out: dict[str, str] = {}
+    pairs: list[tuple[str, str]] = []
+    stripped, errs = _strip_css_comments(style or "")
+    for item in _split_top_level(stripped, ";"):
+        if not item:
+            continue
+        parsed = _split_decl(item)
+        if parsed is None:
+            errs.append(f"malformed style declaration {item!r}")
+            continue
+        k, v = parsed[0].lower(), parsed[1]
+        if "!" in v:
+            errs.append(f"forbidden '!' modifier in style declaration {item!r}")
+        if k in out:
+            errs.append(f"duplicate style property {k!r}")
+        out[k] = v
+        pairs.append((k, v))
+    return out, pairs, errs
+
+
+def _normalize_colors_with_alpha(val: str) -> tuple[list[tuple[str, float]], list[str]]:
+    """Return ([(#RRGGBB, alpha 0..1), ...], syntax errors)."""
+    found: list[tuple[str, float]] = []
+    errors: list[str] = []
+    v = (val or "").strip()
+    if not v or v.lower() in ("none", "transparent", "currentcolor", "inherit"):
+        return found, errors
+    for m in _HEX_RE.finditer(v):
+        h = m.group(1).upper()
+        if len(h) in (3, 4):
+            alpha = int(h[3] * 2, 16) / 255.0 if len(h) == 4 else 1.0
+            found.append((f"#{''.join(ch * 2 for ch in h[:3])}", alpha))
+        elif len(h) in (6, 8):
+            alpha = int(h[6:8], 16) / 255.0 if len(h) == 8 else 1.0
+            found.append((f"#{h[:6]}", alpha))
+        else:
+            errors.append(f"invalid hex color #{h}")
+    matched_spans: list[tuple[int, int]] = []
+    for m in _FUNC_COLOR_RE.finditer(v):
+        matched_spans.append(m.span())
+        kind = m.group(1).lower()
+        raw_args = m.group(2).strip()
+        if raw_args.startswith("/") or raw_args.endswith("/") or raw_args.count("/") > 1:
+            errors.append(f"invalid color {m.group(0)!r}")
+            continue
+        parts = [p.strip() for p in re.split(r"[\s,/]+", raw_args) if p.strip()]
+        if len(parts) not in (3, 4):
+            errors.append(f"invalid color {m.group(0)!r}")
+            continue
+        try:
+            alpha = 1.0
+            if len(parts) == 4:
+                ap = parts[3]
+                alpha = _finite(_parse_num(ap[:-1]) / 100.0 if ap.endswith("%") else _parse_num(ap), ap)
+            if kind.startswith("rgb"):
+                rgb = [
+                    round(_finite(_parse_num(p[:-1]) * 2.55, p)) if p.endswith("%") else round(_finite(_parse_num(p), p))
+                    for p in parts[:3]
+                ]
+                r, g, b = (max(0, min(255, c)) for c in rgb)
+            else:
+                hp = parts[0].strip().lower()
+                if hp.endswith("turn"):
+                    h_raw = _finite(_parse_num(hp[:-4]) * 360.0, hp)
+                elif hp.endswith("grad"):
+                    h_raw = _finite(_parse_num(hp[:-4]) * 0.9, hp)
+                elif hp.endswith("rad"):
+                    h_raw = _finite(math.degrees(_parse_num(hp[:-3])), hp)
+                elif hp.endswith("deg"):
+                    h_raw = _finite(_parse_num(hp[:-3]), hp)
+                else:
+                    h_raw = _finite(_parse_num(hp), hp)
+                if not parts[1].endswith("%") or not parts[2].endswith("%"):
+                    raise ValueError("hsl saturation/lightness must use %")
+                hue = _finite((h_raw % 360.0) / 360.0, hp)
+                sat = _finite(_parse_num(parts[1][:-1]) / 100.0, parts[1])
+                lig = _finite(_parse_num(parts[2][:-1]) / 100.0, parts[2])
+                rf, gf, bf = colorsys.hls_to_rgb(hue, max(0.0, min(1.0, lig)), max(0.0, min(1.0, sat)))
+                r, g, b = (round(_finite(rf * 255, "hsl r")), round(_finite(gf * 255, "hsl g")), round(_finite(bf * 255, "hsl b")))
+        except (ValueError, OverflowError):
+            errors.append(f"invalid color {m.group(0)!r}")
+            continue
+        found.append((f"#{r:02X}{g:02X}{b:02X}", max(0.0, min(1.0, alpha))))
+    for hm in _FUNC_COLOR_HEAD_RE.finditer(v):
+        if not any(s <= hm.start() < e for s, e in matched_spans):
+            errors.append(f"unclosed/malformed functional color in {v!r}")
+    return found, errors
+
+
+def _hex_pat(hx: str) -> re.Pattern[str]:
+    raw = hx.lstrip("#").casefold()
+    pat = _HEX_BOUNDARY_CACHE.get(raw)
+    if pat is None:
+        pat = re.compile(
+            rf"(?:(?:%23|#)[0-9a-f]{{2}}{re.escape(raw)}|(?:%23|#){re.escape(raw)}(?:[0-9a-f]{{2}})?|0x[0-9a-f]{{2}}{re.escape(raw)}|0x{re.escape(raw)})(?![0-9a-f])",
+            re.I,
+        )
+        _HEX_BOUNDARY_CACHE[raw] = pat
+    return pat
+
+
+def _scan_text_hexes(label: str, text: str, banned: frozenset[str]) -> list[str]:
+    errors = [f"{label}: banned hex {hx}" for hx in sorted(banned) if _hex_pat(hx).search(text)]
+    cols, c_errs = _normalize_colors_with_alpha(text)
+    errors.extend(f"{label}: {ce}" for ce in c_errs)
+    for hx, _ in cols:
+        if hx in banned:
+            msg = f"{label}: banned hex {hx}"
+            if msg not in errors:
+                errors.append(msg)
+    return errors
+
+
 def _path_bbox(d: str, mat: Matrix) -> tuple[float, float, float, float]:
-    toks = _PATH_TOKEN_RE.findall(d)
+    """Strict cursor-tokenized uppercase-MLHVZ SVG path bbox parser."""
     xs: list[float] = []
     ys: list[float] = []
     cx = cy = sx = sy = 0.0
     cmd = ""
-    i = 0
-    while i < len(toks):
-        tok = toks[i]
+    pos = 0
+    n = len(d)
+    args_for_cmd = 0
+    saw_comma = False
+
+    def skip_sep(*, allow_comma: bool) -> None:
+        nonlocal pos, saw_comma
+        saw_comma = False
+        while pos < n and d[pos] in " \t\r\n,":
+            if d[pos] == ",":
+                if not allow_comma or saw_comma:
+                    raise ValueError(f"illegal comma in path data at offset {pos}")
+                saw_comma = True
+            pos += 1
+
+    def read_num() -> float:
+        nonlocal pos
+        m = _PATH_TOKEN_RE.match(d, pos)
+        if not m or m.group(0).isalpha():
+            raise ValueError(f"expected number in path data at offset {pos}: {d[pos:pos+10]!r}")
+        pos = m.end()
+        return _finite(float(m.group(0)), d)
+
+    skip_sep(allow_comma=False)
+    while pos < n:
+        m = _PATH_TOKEN_RE.match(d, pos)
+        if not m:
+            raise ValueError(f"invalid character in path data at offset {pos}: {d[pos:pos+10]!r}")
+        tok = m.group(0)
         if tok.isalpha():
+            if saw_comma:
+                raise ValueError(f"trailing comma before command {tok!r} at offset {pos}")
+            if cmd in ("M", "L", "H", "V") and args_for_cmd == 0:
+                raise ValueError(f"missing arguments for path command {cmd!r}")
+            if tok not in ("M", "L", "H", "V", "Z"):
+                raise ValueError(f"non-uppercase-MLHVZ path command {tok!r}")
             cmd = tok
-            i += 1
+            pos = m.end()
+            args_for_cmd = 0
             if cmd == "Z":
+                if not xs:
+                    raise ValueError("Z command without prior subpath")
                 cx, cy = sx, sy
-            elif cmd not in ("M", "L", "H", "V"):
-                raise ValueError(f"non-uppercase-MLHVZ path command {cmd!r}")
+                xs_pt, ys_pt = _apply(mat, cx, cy)
+                xs.append(xs_pt)
+                ys.append(ys_pt)
+            skip_sep(allow_comma=False)
             continue
-        if cmd in ("M", "L") and i + 1 < len(toks):
-            cx, cy = _finite(float(toks[i]), d), _finite(float(toks[i + 1]), d)
-            i += 2
+        if cmd == "":
+            raise ValueError(f"path data must start with command near {tok!r}")
+        if cmd == "Z":
+            raise ValueError(f"unexpected argument after Z near {tok!r}")
+        if cmd in ("M", "L"):
+            nx = read_num()
+            skip_sep(allow_comma=True)
+            ny = read_num()
+            cx, cy = nx, ny
             if cmd == "M":
                 sx, sy = cx, cy
                 cmd = "L"
+            args_for_cmd += 2
         elif cmd == "H":
-            cx = _finite(float(toks[i]), d)
-            i += 1
+            cx = read_num()
+            args_for_cmd += 1
         elif cmd == "V":
-            cy = _finite(float(toks[i]), d)
-            i += 1
-        else:
-            raise ValueError(f"malformed path data near {tok!r}")
+            cy = read_num()
+            args_for_cmd += 1
         px, py = _apply(mat, cx, cy)
         xs.append(px)
         ys.append(py)
+        skip_sep(allow_comma=True)
+    if saw_comma:
+        raise ValueError("trailing comma at end of path data")
+    if cmd in ("M", "L", "H", "V") and args_for_cmd == 0:
+        raise ValueError(f"missing arguments for trailing path command {cmd!r}")
     if not xs:
         raise ValueError("empty path data")
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def _norm_hex(raw: str) -> str:
-    h = raw.lstrip("#").upper()
-    if len(h) == 3:
-        h = "".join(c * 2 for c in h)
-    return f"#{h}"
+def _parse_points(raw: str) -> list[tuple[float, float]]:
+    pts: list[tuple[float, float]] = []
+    nums: list[float] = []
+    pos = 0
+    n = len(raw)
+    saw_comma = False
+    while pos < n and raw[pos] in " \t\r\n":
+        pos += 1
+    while pos < n:
+        m = re.match(_NUM_STR, raw[pos:])
+        if not m:
+            raise ValueError(f"invalid points coordinate near {raw[pos:pos+10]!r}")
+        nums.append(_finite(float(m.group(0)), raw))
+        pos += m.end()
+        saw_comma = False
+        while pos < n and raw[pos] in " \t\r\n,":
+            if raw[pos] == ",":
+                if saw_comma:
+                    raise ValueError("consecutive commas in points attribute")
+                saw_comma = True
+            pos += 1
+    if saw_comma or not nums or len(nums) % 2 != 0:
+        raise ValueError(f"malformed points attribute: {raw!r}")
+    for i in range(0, len(nums), 2):
+        pts.append((nums[i], nums[i + 1]))
+    return pts
+
+
+def _eff_attr(st: dict[str, str], attrib: dict[str, str], name: str, default: str | None = None) -> str | None:
+    if name in st:
+        return st[name]
+    if name in attrib:
+        return attrib[name]
+    return default
+
+
+def _shape_bbox(node: ET.Element, st: dict[str, str], mat: Matrix) -> tuple[float, float, float, float]:
+    tag = node.tag.rsplit("}", 1)[-1].lower()
+    if tag == "rect":
+        x = _parse_num(_eff_attr(st, node.attrib, "x", "0") or "0")
+        y = _parse_num(_eff_attr(st, node.attrib, "y", "0") or "0")
+        w = _parse_num(_eff_attr(st, node.attrib, "width", "0") or "0")
+        h = _parse_num(_eff_attr(st, node.attrib, "height", "0") or "0")
+        rx_s = _eff_attr(st, node.attrib, "rx")
+        ry_s = _eff_attr(st, node.attrib, "ry")
+        if w < 0 or h < 0:
+            raise ValueError(f"negative rect width/height ({w}x{h})")
+        if (rx_s is not None and _parse_num(rx_s) < 0) or (ry_s is not None and _parse_num(ry_s) < 0):
+            raise ValueError("negative rect rx/ry")
+        pts = [_apply(mat, x, y), _apply(mat, x + w, y), _apply(mat, x, y + h), _apply(mat, x + w, y + h)]
+        return min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)
+    if tag == "path":
+        return _path_bbox(node.attrib.get("d", ""), mat)
+    if tag == "circle":
+        cx = _parse_num(_eff_attr(st, node.attrib, "cx", "0") or "0")
+        cy = _parse_num(_eff_attr(st, node.attrib, "cy", "0") or "0")
+        r = _parse_num(_eff_attr(st, node.attrib, "r", "0") or "0")
+        if r < 0:
+            raise ValueError(f"negative circle radius {r}")
+        tx, ty = _apply(mat, cx, cy)
+        dx = r * math.hypot(mat[0], mat[2])
+        dy = r * math.hypot(mat[1], mat[3])
+        return tx - dx, ty - dy, tx + dx, ty + dy
+    if tag == "ellipse":
+        cx = _parse_num(_eff_attr(st, node.attrib, "cx", "0") or "0")
+        cy = _parse_num(_eff_attr(st, node.attrib, "cy", "0") or "0")
+        rx = _parse_num(_eff_attr(st, node.attrib, "rx", "0") or "0")
+        ry = _parse_num(_eff_attr(st, node.attrib, "ry", "0") or "0")
+        if rx < 0 or ry < 0:
+            raise ValueError(f"negative ellipse radii ({rx},{ry})")
+        tx, ty = _apply(mat, cx, cy)
+        dx = math.hypot(mat[0] * rx, mat[2] * ry)
+        dy = math.hypot(mat[1] * rx, mat[3] * ry)
+        return tx - dx, ty - dy, tx + dx, ty + dy
+    if tag == "line":
+        x1 = _parse_num(_eff_attr(st, node.attrib, "x1", "0") or "0")
+        y1 = _parse_num(_eff_attr(st, node.attrib, "y1", "0") or "0")
+        x2 = _parse_num(_eff_attr(st, node.attrib, "x2", "0") or "0")
+        y2 = _parse_num(_eff_attr(st, node.attrib, "y2", "0") or "0")
+        p1, p2 = _apply(mat, x1, y1), _apply(mat, x2, y2)
+        return min(p1[0], p2[0]), min(p1[1], p2[1]), max(p1[0], p2[0]), max(p1[1], p2[1])
+    if tag in ("polygon", "polyline"):
+        pts = [_apply(mat, x, y) for x, y in _parse_points(node.attrib.get("points", ""))]
+        return min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)
+    raise ValueError(f"unsupported shape tag <{tag}>")
+
+
+def _pad_bbox(bbox: tuple[float, float, float, float], sw: float, mat: Matrix) -> tuple[float, float, float, float]:
+    bx0, by0, bx1, by1 = (_finite(v, "bbox") for v in bbox)
+    pad_x = _finite((_finite(sw, "stroke-width") * _finite(math.hypot(mat[0], mat[2]), "scale_x")) / 2.0, "pad_x")
+    pad_y = _finite((_finite(sw, "stroke-width") * _finite(math.hypot(mat[1], mat[3]), "scale_y")) / 2.0, "pad_y")
+    return (
+        _finite(bx0 - pad_x, "bbox x0"),
+        _finite(by0 - pad_y, "bbox y0"),
+        _finite(bx1 + pad_x, "bbox x1"),
+        _finite(by1 + pad_y, "bbox y1"),
+    )
+
+
+def _is_hidden_or_translucent(st: dict[str, str], attrib: dict[str, str]) -> bool:
+    if (_eff_attr(st, attrib, "display", "") or "").strip().lower() == "none":
+        return True
+    if (_eff_attr(st, attrib, "visibility", "") or "").strip().lower() in ("hidden", "collapse"):
+        return True
+    for op_attr in ("opacity", "fill-opacity"):
+        raw = _eff_attr(st, attrib, op_attr)
+        if raw is not None:
+            try:
+                if _parse_num(raw) < 1.0:
+                    return True
+            except ValueError:
+                return True
+    return False
+
+
+def _resolve_paint(raw: str | None, inherited: str, cur_color: str) -> str:
+    if raw is None:
+        return inherited
+    low = raw.strip().lower()
+    if low == "inherit":
+        return inherited
+    if low == "currentcolor":
+        return cur_color
+    return raw.strip()
+
+
+def _check_svg_color_list(label: str, raw: str, product: str, errors: list[str]) -> list[tuple[str, float]]:
+    pairs, errs = _normalize_colors_with_alpha(raw)
+    errors.extend(f"{label}: {ce}" for ce in errs)
+    for hx, _ in pairs:
+        if hx in BANNED_LEGACY_HEXES:
+            errors.append(f"{label}: banned legacy hex {hx}")
+        if product == "shaft" and hx in ("#C4162A", "#526378"):
+            errors.append(f"{label}: shaft SVG must not contain {hx}")
+        elif product == "automatest" and hx == "#526378":
+            errors.append(f"{label}: automatest SVG must not contain {hx}")
+    return pairs
+
+
+def _has_parent_symlink(path: Path, base: Path) -> bool:
+    cur = path
+    base_res = base.resolve()
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == base or cur.resolve() == base_res or cur.parent == cur:
+            return False
+        cur = cur.parent
 
 
 def _read_contained_bytes(path: Path, root: Path, label: str) -> tuple[bytes | None, str | None]:
     try:
-        if path.is_symlink() or not path.is_file():
+        if _has_parent_symlink(path, root) or not path.is_file():
             return None, f"{label}: missing or symlink"
-        if not path.resolve().is_relative_to(root):
+        if not path.resolve().is_relative_to(root.resolve()):
             return None, f"{label}: escapes repository root"
         return path.read_bytes(), None
     except OSError as exc:
         return None, f"{label}: unreadable ({exc})"
 
 
-def _check_svg(label: str, raw_bytes: bytes, product: str, expected_aria: str, is_dark: bool) -> list[str]:
+def _check_svg(label: str, raw_bytes: bytes, product: str, expected_aria: str, is_dark: bool) -> tuple[list[str], tuple[float, float] | None]:
     errors: list[str] = []
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        return [f"{label}: invalid UTF-8 ({exc})"]
+        return [f"{label}: invalid UTF-8 ({exc})"], None
     if re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", text, re.I):
         errors.append(f"{label}: forbidden DOCTYPE/ENTITY declaration")
     if _NON_XML_PI_RE.search(text):
@@ -211,7 +815,7 @@ def _check_svg(label: str, raw_bytes: bytes, product: str, expected_aria: str, i
     try:
         xml_root = ET.fromstring(text)
     except ET.ParseError as exc:
-        return errors + [f"{label}: invalid XML ({exc})"]
+        return errors + [f"{label}: invalid XML ({exc})"], None
     if xml_root.tag != _SVG_ROOT_TAG:
         errors.append(f"{label}: root tag {xml_root.tag!r} != {_SVG_ROOT_TAG!r}")
     if xml_root.attrib.get("data-geometry") != "caliber-v1":
@@ -222,12 +826,12 @@ def _check_svg(label: str, raw_bytes: bytes, product: str, expected_aria: str, i
         canvas_w = _parse_num(xml_root.attrib.get("width", "0"))
         canvas_h = _parse_num(xml_root.attrib.get("height", "0"))
     except ValueError as exc:
-        return errors + [f"{label}: invalid width/height ({exc})"]
+        return errors + [f"{label}: invalid width/height ({exc})"], None
     if canvas_h != WIDE_LOCKUP_H or canvas_w <= 0:
         errors.append(f"{label}: dimensions {canvas_w:g}x{canvas_h:g} invalid (expected height {int(WIDE_LOCKUP_H)})")
     vb_raw = (xml_root.attrib.get("viewBox") or "").strip()
     try:
-        vb = [_finite(float(v), vb_raw) for v in re.split(r"[\s,]+", vb_raw) if v]
+        vb = [_parse_num(v) for v in re.split(r"[\s,]+", vb_raw) if v]
     except ValueError:
         vb = []
     if len(vb) != 4 or vb[0] != 0.0 or vb[1] != 0.0 or abs(vb[2] - canvas_w) > 0.01 or abs(vb[3] - WIDE_LOCKUP_H) > 0.01:
@@ -236,108 +840,403 @@ def _check_svg(label: str, raw_bytes: bytes, product: str, expected_aria: str, i
     if "none" in par.split():
         errors.append(f"{label}: preserveAspectRatio must not contain 'none'")
 
+    style_cache: dict[int, dict[str, str]] = {}
     for el in xml_root.iter():
         tag = el.tag.rsplit("}", 1)[-1].lower()
-        if tag in _SVG_FORBIDDEN_TAGS:
+        if tag in _SVG_FORBIDDEN_TAGS or (el is not xml_root and tag == "svg"):
             errors.append(f"{label}: forbidden SVG tag <{tag}>")
+        st, st_pairs, st_errs = _parse_style(el.attrib.get("style", ""))
+        style_cache[id(el)] = st
+        errors.extend(f"{label}: {se}" for se in st_errs)
         for attr, val in el.attrib.items():
             aname = attr.rsplit("}", 1)[-1].lower()
-            if aname.startswith("on") or aname in ("href", "base"):
+            if aname.startswith("on") or aname in ("href", "base", "clip-path", "mask"):
                 errors.append(f"{label}: forbidden SVG attribute {attr!r}")
+            if "\\" in val:
+                errors.append(f"{label}: forbidden backslash in attribute {attr!r}")
             if _SVG_FORBIDDEN_URI_RE.search(val):
                 errors.append(f"{label}: forbidden URI/function in attribute {attr!r}")
-            for hm in _HEX_RE.finditer(val):
-                hx = _norm_hex(hm.group(1))
-                if hx in BANNED_LEGACY_HEXES:
-                    errors.append(f"{label}: banned legacy hex {hx}")
-                if product == "shaft" and hx == "#C4162A":
-                    errors.append(f"{label}: shaft SVG must not contain Automatest crimson #C4162A")
+            if aname in _SVG_COLOR_ATTRS:
+                _check_svg_color_list(label, val, product, errors)
+            elif aname != "style":
+                cols, _ = _normalize_colors_with_alpha(val)
+                for hx, _ in cols:
+                    if hx in BANNED_LEGACY_HEXES:
+                        errors.append(f"{label}: banned legacy hex {hx}")
+                    if product == "shaft" and hx in ("#C4162A", "#526378"):
+                        errors.append(f"{label}: shaft SVG must not contain {hx}")
+                    elif product == "automatest" and hx == "#526378":
+                        errors.append(f"{label}: automatest SVG must not contain {hx}")
+        for k, v in st_pairs:
+            if k not in _SVG_ALLOWED_STYLE_PROPS:
+                errors.append(f"{label}: forbidden/unsupported SVG style property {k!r}")
+            if k in _SVG_COLOR_ATTRS:
+                _check_svg_color_list(label, v, product, errors)
+            elif k in ("width", "height", "stroke-width", "r", "rx", "ry"):
+                try:
+                    if _parse_num(v) < 0:
+                        errors.append(f"{label}: negative style {k}={v!r}")
+                except ValueError as exc:
+                    errors.append(f"{label}: invalid style {k} ({exc})")
+        for k in ("width", "height", "stroke-width", "r", "rx", "ry"):
+            if k in el.attrib:
+                try:
+                    if _parse_num(el.attrib[k]) < 0:
+                        errors.append(f"{label}: negative {k}={el.attrib[k]!r}")
+                except ValueError as exc:
+                    errors.append(f"{label}: invalid {k} ({exc})")
         if tag == "path":
             bad = {c for c in re.findall(r"[A-Za-z]", el.attrib.get("d", "")) if c not in "MLHVZ"}
             if bad:
                 errors.append(f"{label}: non-uppercase-MLHVZ path commands {sorted(bad)}")
 
     if len(xml_root) != 2 or any(ch.tag.rsplit("}", 1)[-1] != "g" for ch in xml_root):
-        return errors + [f"{label}: expected exactly 2 <g> children (emblem + wordmark)"]
+        return errors + [f"{label}: expected exactly 2 <g> children (emblem + wordmark)"], (canvas_w, canvas_h)
     groups = list(xml_root)
+
     try:
-        m_tile = _parse_transform(groups[0].attrib.get("transform", ""))
-        m_wm = _parse_transform(groups[1].attrib.get("transform", ""))
-        tile_rects = [ch for ch in groups[0] if ch.tag.rsplit("}", 1)[-1] == "rect"]
-        if not tile_rects:
-            return errors + [f"{label}: missing squircle tile <rect>"]
-        r = tile_rects[0]
-        rx, ry = _parse_num(r.attrib.get("x", "0")), _parse_num(r.attrib.get("y", "0"))
-        rw, rh = _parse_num(r.attrib.get("width", "0")), _parse_num(r.attrib.get("height", "0"))
-        sw = _parse_num(r.attrib.get("stroke-width", "0"))
-        r_mat = _mul(m_tile, _parse_transform(r.attrib.get("transform", "")))
-        t_pts = [_apply(r_mat, rx, ry), _apply(r_mat, rx + rw, ry), _apply(r_mat, rx, ry + rh), _apply(r_mat, rx + rw, ry + rh)]
-        tx0, tx1 = min(p[0] for p in t_pts), max(p[0] for p in t_pts)
-        ty0, ty1 = min(p[1] for p in t_pts), max(p[1] for p in t_pts)
-        tile_right = tx1 + (sw * math.hypot(r_mat[0], r_mat[2])) / 2.0
-        if is_dark:
-            tile_fill = _norm_hex(r.attrib.get("fill", "#000"))
-            for el in xml_root.iter():
-                if el.tag.rsplit("}", 1)[-1] in ("rect", "path") and _norm_hex(el.attrib.get("fill", "#000")) == "#00335C":
-                    if el in list(groups[0]) and tile_fill == "#FFFFFF":
-                        continue
+        m_root = _parse_transform(xml_root.attrib.get("transform", ""))
+        m_tile_grp = _mul(m_root, _parse_transform(groups[0].attrib.get("transform", "")))
+    except ValueError as exc:
+        return errors + [f"{label}: geometry error ({exc})"], (canvas_w, canvas_h)
+
+    root_st = style_cache[id(xml_root)]
+    g0_st = style_cache[id(groups[0])]
+    root_hidden = _is_hidden_or_translucent(root_st, xml_root.attrib)
+    g0_hidden = root_hidden or _is_hidden_or_translucent(g0_st, groups[0].attrib)
+    root_color = _resolve_paint(_eff_attr(root_st, xml_root.attrib, "color"), "", "")
+    g0_color = _resolve_paint(_eff_attr(g0_st, groups[0].attrib, "color"), root_color, root_color)
+    root_fill = _resolve_paint(_eff_attr(root_st, xml_root.attrib, "fill"), "", root_color)
+    g0_fill = _resolve_paint(_eff_attr(g0_st, groups[0].attrib, "fill"), root_fill, g0_color)
+    try:
+        root_sw = _parse_num(_eff_attr(root_st, xml_root.attrib, "stroke-width", "0") or "0")
+        g0_sw = _parse_num(_eff_attr(g0_st, groups[0].attrib, "stroke-width", str(root_sw)) or str(root_sw))
+    except ValueError as exc:
+        return errors + [f"{label}: invalid stroke-width ({exc})"], (canvas_w, canvas_h)
+
+    tile_rects = [ch for ch in groups[0] if ch.tag.rsplit("}", 1)[-1].lower() == "rect"]
+    if not tile_rects:
+        return errors + [f"{label}: missing squircle tile <rect>"], (canvas_w, canvas_h)
+    tile_node = tile_rects[0]
+    tile_st = style_cache[id(tile_node)]
+    tile_inner_bbox: tuple[float, float, float, float] | None = None
+    valid_white_tile: tuple[float, float, float, float] | None = None
+    emblem_right: float | None = None
+    try:
+        tile_mat = _mul(m_tile_grp, _parse_transform(tile_node.attrib.get("transform", "")))
+        tile_sw = _parse_num(_eff_attr(tile_st, tile_node.attrib, "stroke-width", str(g0_sw)) or str(g0_sw))
+        if tile_sw < 0:
+            raise ValueError(f"negative tile stroke-width {tile_sw}")
+        tile_inner_bbox = _shape_bbox(tile_node, tile_st, tile_mat)
+        if (tile_inner_bbox[2] - tile_inner_bbox[0]) <= 0 or (tile_inner_bbox[3] - tile_inner_bbox[1]) <= 0:
+            raise ValueError("non-positive tile <rect> dimensions")
+        tile_outer = _pad_bbox(tile_inner_bbox, tile_sw, tile_mat)
+        emblem_right = tile_outer[2]
+        if tile_outer[0] < 0.0 or tile_outer[1] < 0.0 or tile_outer[2] > canvas_w or tile_outer[3] > canvas_h:
+            errors.append(f"{label}: emblem tile overflows canvas")
+        tile_color = _resolve_paint(_eff_attr(tile_st, tile_node.attrib, "color"), g0_color, g0_color)
+        tile_fill = _resolve_paint(_eff_attr(tile_st, tile_node.attrib, "fill"), g0_fill, tile_color)
+        tile_pairs, _ = _normalize_colors_with_alpha(tile_fill)
+        if not g0_hidden and not _is_hidden_or_translucent(tile_st, tile_node.attrib) and any(
+            col == "#FFFFFF" and alpha >= 1.0 for col, alpha in tile_pairs
+        ):
+            valid_white_tile = tile_inner_bbox
+    except ValueError as exc:
+        errors.append(f"{label}: tile geometry error ({exc})")
+
+    wm_paths_found = 0
+    wm_left = wm_right = wm_top = wm_bot = None
+
+    def walk(
+        node: ET.Element,
+        mat: Matrix,
+        inh_fill: str,
+        inh_stroke: str,
+        inh_color: str,
+        inh_sw: float,
+        in_group: int,
+        hidden: bool,
+    ) -> None:
+        nonlocal emblem_right, wm_paths_found, wm_left, wm_right, wm_top, wm_bot
+        tag = node.tag.rsplit("}", 1)[-1].lower()
+        st = style_cache.get(id(node), {})
+        try:
+            loc = _parse_transform(node.attrib.get("transform", ""))
+            cur_mat = _mul(mat, loc)
+        except ValueError as exc:
+            errors.append(f"{label}: geometry error ({exc})")
+            return
+        cur_color = _resolve_paint(_eff_attr(st, node.attrib, "color"), inh_color, inh_color)
+        cur_fill = _resolve_paint(_eff_attr(st, node.attrib, "fill"), inh_fill, cur_color)
+        cur_stroke = _resolve_paint(_eff_attr(st, node.attrib, "stroke"), inh_stroke, cur_color)
+        cur_hidden = hidden or _is_hidden_or_translucent(st, node.attrib)
+        sw_raw = _eff_attr(st, node.attrib, "stroke-width")
+        cur_sw = inh_sw
+        if sw_raw is not None:
+            try:
+                cur_sw = _parse_num(sw_raw)
+            except ValueError as exc:
+                errors.append(f"{label}: geometry error ({exc})")
+                return
+            if cur_sw < 0:
+                errors.append(f"{label}: negative stroke-width {cur_sw}")
+                return
+
+        if is_dark and in_group != 0:
+            for paint_val in (cur_fill, cur_stroke):
+                cols, _ = _normalize_colors_with_alpha(paint_val)
+                if any(col == "#00335C" for col, _ in cols):
                     errors.append(f"{label}: dark SVG uses #00335C outside white emblem tile")
-        wm_paths = [ch for ch in groups[1] if ch.tag.rsplit("}", 1)[-1] == "path"]
-        if not wm_paths:
-            return errors + [f"{label}: missing wordmark <path>"]
-        wm_left = wm_right = wm_top = wm_bot = None
-        for wp in wm_paths:
-            x0, y0, x1, y1 = _path_bbox(wp.attrib.get("d", ""), _mul(m_wm, _parse_transform(wp.attrib.get("transform", ""))))
-            wm_left = x0 if wm_left is None else min(wm_left, x0)
-            wm_right = x1 if wm_right is None else max(wm_right, x1)
-            wm_top = y0 if wm_top is None else min(wm_top, y0)
-            wm_bot = y1 if wm_bot is None else max(wm_bot, y1)
-        assert wm_left is not None and wm_right is not None and wm_top is not None and wm_bot is not None
-        gap = wm_left - tile_right
+                    break
+
+        if tag in _SVG_SHAPE_TAGS:
+            try:
+                raw_bb = _shape_bbox(node, st, cur_mat)
+                pad_bb = _pad_bbox(raw_bb, cur_sw, cur_mat)
+            except ValueError as exc:
+                errors.append(f"{label}: geometry error ({exc})")
+                return
+            if pad_bb[0] < 0.0 or pad_bb[1] < 0.0 or pad_bb[2] > canvas_w or pad_bb[3] > canvas_h:
+                errors.append(f"{label}: geometry overflows canvas on <{tag}>")
+            if in_group == 0:
+                emblem_right = pad_bb[2] if emblem_right is None else max(emblem_right, pad_bb[2])
+                if is_dark:
+                    uses_navy = any(
+                        col == "#00335C"
+                        for pv in (cur_fill, cur_stroke)
+                        for col, _ in _normalize_colors_with_alpha(pv)[0]
+                    )
+                    if uses_navy:
+                        if valid_white_tile is None:
+                            errors.append(f"{label}: dark SVG uses #00335C without opaque visible white emblem tile")
+                        else:
+                            tx0, ty0, tx1, ty1 = valid_white_tile
+                            if pad_bb[0] < tx0 - 0.01 or pad_bb[1] < ty0 - 0.01 or pad_bb[2] > tx1 + 0.01 or pad_bb[3] > ty1 + 0.01:
+                                errors.append(f"{label}: dark SVG #00335C <{tag}> overflows white emblem tile")
+            elif in_group == 1:
+                if tag == "path":
+                    wm_paths_found += 1
+                    if cur_hidden:
+                        errors.append(f"{label}: wordmark <path> must be visible and opaque")
+                wm_left = pad_bb[0] if wm_left is None else min(wm_left, pad_bb[0])
+                wm_right = pad_bb[2] if wm_right is None else max(wm_right, pad_bb[2])
+                wm_top = pad_bb[1] if wm_top is None else min(wm_top, pad_bb[1])
+                wm_bot = pad_bb[3] if wm_bot is None else max(wm_bot, pad_bb[3])
+
+        for idx, ch in enumerate(node):
+            child_group = idx if node is xml_root else in_group
+            walk(ch, cur_mat, cur_fill, cur_stroke, cur_color, cur_sw, child_group, cur_hidden)
+
+    walk(xml_root, IDENTITY, "", "", "", 0.0, -1, False)
+
+    if wm_paths_found == 0:
+        errors.append(f"{label}: missing wordmark <path>")
+    elif wm_left is not None and emblem_right is not None:
+        gap = wm_left - emblem_right
         if gap < 67.2:
             errors.append(f"{label}: optical gap={gap:.2f}px < 67.2px (0.35H)")
-        if wm_right > canvas_w or wm_top < 0.0 or wm_bot > canvas_h or ty0 < 0.0 or ty1 > canvas_h or tx0 < 0.0:
+        if (wm_right is not None and wm_right > canvas_w) or (wm_top is not None and wm_top < 0.0) or (wm_bot is not None and wm_bot > canvas_h) or wm_left < 0.0:
             errors.append(f"{label}: geometry overflows canvas")
-    except ValueError as exc:
-        errors.append(f"{label}: geometry error ({exc})")
+
+    return errors, (canvas_w, canvas_h)
+
+
+def _check_mono_value(val: str) -> str | None:
+    if _CSS_URL_RE.search(val) or "var(" in val.lower():
+        return f"invalid --caliber-font-mono value {val!r}"
+    raw_fams = [p.strip() for p in _split_top_level(val, ",")]
+    fams = [_unquote_css_str(p).strip() for p in raw_fams]
+    if not fams or any(not f for f in fams):
+        return f"empty family in --caliber-font-mono value {val!r}"
+    if fams[0] != "IBM Plex Mono":
+        return f"--caliber-font-mono must start with 'IBM Plex Mono', got {fams[0]!r}"
+    if raw_fams[-1].lower() != "monospace":
+        return f"--caliber-font-mono must end with unquoted monospace keyword, got {raw_fams[-1]!r}"
+    for f in fams:
+        if f.lower() not in ALLOWED_MONO_FAMILIES:
+            return f"--caliber-font-mono contains disallowed non-mono family {f!r}"
+    return None
+
+
+def _check_css(css_raw: bytes) -> list[str]:
+    label = "profile/assets/fonts/caliber-duo.css"
+    errors: list[str] = []
+    try:
+        raw_text = css_raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [f"{label}: invalid UTF-8 ({exc})"]
+    if "automa-test" in raw_text.casefold():
+        errors.append(f"{label}: forbidden legacy AUTOMA-TEST string")
+    css, strip_errs = _strip_css_comments(raw_text)
+    errors.extend(f"{label}: {se}" for se in strip_errs)
+    if strip_errs:
+        return errors
+    if _CSS_BAD_RE.search(css):
+        errors.append(f"{label}: forbidden @import, external/active URI, or escape")
+    errors.extend(_scan_text_hexes(label, css, BANNED_CSS_HEXES))
+
+    blocks, parse_errs = _parse_css_tree(css)
+    errors.extend(f"{label}: {pe}" for pe in parse_errs)
+    if parse_errs:
+        return errors
+
+    found_ff_tuples: list[tuple[str, str, str]] = []
+    root_mono_count = 0
+
+    # Iterative stack traversal with no depth clamping.
+    stack: list[_CssBlock] = list(reversed(blocks))
+    while stack:
+        blk = stack.pop()
+        is_ff = blk.prelude.lower() == "@font-face"
+        if is_ff:
+            if blk.is_nested:
+                errors.append(f"{label}: nested @font-face block is forbidden")
+            if blk.children:
+                errors.append(f"{label}: @font-face must not contain nested blocks")
+            props: dict[str, str] = {}
+            for d_raw in blk.decls_raw:
+                parsed = _split_decl(d_raw)
+                if parsed is None:
+                    errors.append(f"{label}: malformed @font-face declaration {d_raw!r}")
+                    continue
+                k, v = parsed[0].lower(), parsed[1]
+                if k in props:
+                    errors.append(f"{label}: duplicate @font-face property {k!r}")
+                if k not in _ALLOWED_FF_PROPS:
+                    errors.append(f"{label}: unexpected @font-face property {k!r}")
+                props[k] = v
+                if re.search(r"#[0-9a-fA-F]{5}(?![0-9a-fA-F])|#[0-9a-fA-F]{7}(?![0-9a-fA-F])", v):
+                    errors.append(f"{label}: invalid hex length in {v!r}")
+            fam = _unquote_css_str(props.get("font-family", ""))
+            wt = props.get("font-weight", "").strip()
+            fst = props.get("font-style", "").strip().lower()
+            fdp = props.get("font-display", "").strip().lower()
+            src_raw = props.get("src", "")
+            sm = _CSS_SRC_RE.match(src_raw)
+            if not sm:
+                errors.append(f"{label}: invalid @font-face src {src_raw!r}")
+            else:
+                src_url = next(g for g in sm.groups()[:3] if g is not None)
+                src_fmt = next(g for g in sm.groups()[3:] if g is not None).lower()
+                if src_fmt != "woff2":
+                    errors.append(f"{label}: @font-face format must be 'woff2', got {src_fmt!r}")
+                tup = (fam, wt, src_url)
+                found_ff_tuples.append(tup)
+                if tup not in CALIBER_FONT_FACE_TUPLES:
+                    errors.append(f"{label}: unexpected @font-face tuple {tup!r}")
+            if fst != "normal":
+                errors.append(f"{label}: @font-face font-style must be 'normal', got {fst!r}")
+            if fdp != "swap":
+                errors.append(f"{label}: @font-face font-display must be 'swap', got {fdp!r}")
+            if len(list(_CSS_URL_RE.finditer(" ".join(blk.decls_raw)))) != 1:
+                errors.append(f"{label}: @font-face must declare exactly 1 url()")
+        else:
+            if _CSS_URL_RE.search(blk.prelude):
+                errors.append(f"{label}: url() forbidden outside @font-face")
+            if re.search(r"#[0-9a-fA-F]{5}(?![0-9a-fA-F])|#[0-9a-fA-F]{7}(?![0-9a-fA-F])", blk.prelude):
+                errors.append(f"{label}: invalid hex length in selector {blk.prelude!r}")
+            is_root = bool(re.search(r":root\b", blk.prelude, re.I))
+            for d_raw in blk.decls_raw:
+                parsed = _split_decl(d_raw)
+                if parsed is None:
+                    errors.append(f"{label}: malformed CSS declaration {d_raw!r}")
+                    continue
+                k, v = parsed[0].lower(), parsed[1]
+                if _CSS_URL_RE.search(v):
+                    errors.append(f"{label}: url() forbidden outside @font-face")
+                if re.search(r"#[0-9a-fA-F]{5}(?![0-9a-fA-F])|#[0-9a-fA-F]{7}(?![0-9a-fA-F])", v):
+                    errors.append(f"{label}: invalid hex length in {v!r}")
+                if k == "--caliber-font-mono":
+                    if is_root:
+                        root_mono_count += 1
+                    m_err = _check_mono_value(v)
+                    if m_err:
+                        errors.append(f"{label}: {m_err}")
+            for ch in reversed(blk.children):
+                stack.append(ch)
+
+    if sorted(found_ff_tuples) != sorted(CALIBER_FONT_FACE_TUPLES):
+        errors.append(f"{label}: @font-face tuples {sorted(found_ff_tuples)} != {sorted(CALIBER_FONT_FACE_TUPLES)}")
+    if root_mono_count != 1:
+        errors.append(f"{label}: :root must declare --caliber-font-mono exactly once (found {root_mono_count})")
     return errors
 
 
 def _check_fonts(root: Path, assets: Path) -> list[str]:
     errors: list[str] = []
     fonts_dir = assets / "fonts"
-    if fonts_dir.is_symlink() or not fonts_dir.is_dir() or not fonts_dir.resolve().is_relative_to(root):
+    if _has_parent_symlink(fonts_dir, root) or not fonts_dir.is_dir() or not fonts_dir.resolve().is_relative_to(root.resolve()):
         return ["profile/assets/fonts: missing, symlink, or escapes repo root"]
     expected = set(CALIBER_FONTS_EXPECTED) | set(CALIBER_TTFS_EXPECTED) | {"caliber-duo.css", "caliber-duo-font-manifest.json"}
-    extra = sorted(p.name for p in fonts_dir.iterdir() if p.name not in expected)
-    if extra:
-        errors.append(f"profile/assets/fonts: unexpected extra files {extra}")
-    manifest_raw, m_err = _read_contained_bytes(fonts_dir / "caliber-duo-font-manifest.json", root, "profile/assets/fonts/caliber-duo-font-manifest.json")
+    for p in sorted(fonts_dir.iterdir()):
+        if p.is_symlink():
+            errors.append(f"profile/assets/fonts/{p.name}: unexpected symlink")
+        elif p.name not in expected:
+            errors.append(f"profile/assets/fonts: unexpected extra file {p.name!r}")
+    manifest_label = "profile/assets/fonts/caliber-duo-font-manifest.json"
+    manifest_raw, m_err = _read_contained_bytes(fonts_dir / "caliber-duo-font-manifest.json", root, manifest_label)
     if m_err is not None or manifest_raw is None:
-        return errors + [m_err or "profile/assets/fonts/caliber-duo-font-manifest.json: missing"]
+        return errors + [m_err or f"{manifest_label}: missing"]
     try:
         manifest = json.loads(manifest_raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
-        return errors + [f"profile/assets/fonts/caliber-duo-font-manifest.json: unreadable ({exc})"]
-    if isinstance(manifest, dict) and "pendingUpstream" in manifest:
-        errors.append("profile/assets/fonts/caliber-duo-font-manifest.json: unexpected pendingUpstream section after full v1.0.0 sync")
+        return errors + [f"{manifest_label}: unreadable ({exc})"]
+    if not isinstance(manifest, dict):
+        return errors + [f"{manifest_label}: root must be an object"]
+    if "pendingUpstream" in manifest:
+        errors.append(f"{manifest_label}: unexpected pendingUpstream section after full v1.0.0 sync")
+    for mk, mv in (
+        ("schema", "caliber-font-manifest/v1"),
+        ("version", "1.0.0"),
+        ("fontSuiteId", "caliber-duo-v1"),
+        ("geometry", "caliber-v1"),
+    ):
+        if manifest.get(mk) != mv:
+            errors.append(f"{manifest_label}: {mk}={manifest.get(mk)!r} != {mv!r}")
+
+    fonts_list = manifest.get("fonts")
     by_file: dict[str, dict[str, object]] = {}
     ttfs_by_file: dict[str, dict[str, object]] = {}
-    for entry in (manifest.get("fonts") or []) if isinstance(manifest, dict) else []:
-        if isinstance(entry, dict) and isinstance(entry.get("woff2"), dict):
-            wf = entry["woff2"].get("file")
-            if isinstance(wf, str):
-                if wf in by_file:
-                    errors.append(f"profile/assets/fonts/caliber-duo-font-manifest.json: duplicate entry for {wf}")
-                else:
-                    by_file[wf] = entry["woff2"]
-        if isinstance(entry, dict) and isinstance(entry.get("ttf"), dict):
-            tf = entry["ttf"].get("file")
-            if isinstance(tf, str):
-                if tf in ttfs_by_file:
-                    errors.append(f"profile/assets/fonts/caliber-duo-font-manifest.json: duplicate entry for {tf}")
-                else:
-                    ttfs_by_file[tf] = entry["ttf"]
+    seen_tuples: set[tuple[str, int, str, str]] = set()
+    if not isinstance(fonts_list, list):
+        errors.append(f"{manifest_label}: fonts must be a list")
+    else:
+        for entry in fonts_list:
+            if not isinstance(entry, dict):
+                errors.append(f"{manifest_label}: invalid non-object font entry {entry!r}")
+                continue
+            fam = entry.get("family")
+            wt = entry.get("weight")
+            wobj = entry.get("woff2")
+            tobj = entry.get("ttf")
+            wfile = wobj.get("file") if isinstance(wobj, dict) else None
+            tfile = tobj.get("file") if isinstance(tobj, dict) else None
+            if (
+                not isinstance(fam, str)
+                or isinstance(wt, bool)
+                or not isinstance(wt, int)
+                or not isinstance(wfile, str)
+                or not isinstance(tfile, str)
+            ):
+                errors.append(f"{manifest_label}: malformed canonical fields in font entry {entry!r}")
+                continue
+            tup = (fam, wt, wfile, tfile)
+            if tup not in CALIBER_MANIFEST_ENTRIES:
+                errors.append(f"{manifest_label}: non-canonical font entry {tup!r}")
+            elif tup in seen_tuples:
+                errors.append(f"{manifest_label}: duplicate font entry {tup!r}")
+            seen_tuples.add(tup)
+            if wfile in by_file:
+                errors.append(f"{manifest_label}: duplicate entry for {wfile}")
+            else:
+                by_file[wfile] = wobj  # type: ignore[assignment]
+            if tfile in ttfs_by_file:
+                errors.append(f"{manifest_label}: duplicate entry for {tfile}")
+            else:
+                ttfs_by_file[tfile] = tobj  # type: ignore[assignment]
+        if len(fonts_list) != len(CALIBER_MANIFEST_ENTRIES):
+            errors.append(f"{manifest_label}: expected {len(CALIBER_MANIFEST_ENTRIES)} font entries, got {len(fonts_list)}")
+
     for fname in CALIBER_FONTS_EXPECTED:
         data, f_err = _read_contained_bytes(fonts_dir / fname, root, f"profile/assets/fonts/{fname}")
         if f_err is not None or data is None:
@@ -351,13 +1250,15 @@ def _check_fonts(root: Path, assets: Path) -> list[str]:
             errors.append(f"profile/assets/fonts/{fname}: WOFF2 header length {hdr_len} != {len(data)}")
         meta = by_file.get(fname)
         if not meta:
-            errors.append(f"profile/assets/fonts/caliber-duo-font-manifest.json: missing entry for {fname}")
+            errors.append(f"{manifest_label}: missing entry for {fname}")
             continue
-        if meta.get("bytes") != len(data) or isinstance(meta.get("bytes"), bool):
-            errors.append(f"profile/assets/fonts/{fname}: byte count {len(data)} != manifest {meta.get('bytes')!r}")
+        mbytes = meta.get("bytes")
+        if isinstance(mbytes, bool) or not isinstance(mbytes, int) or mbytes != len(data):
+            errors.append(f"profile/assets/fonts/{fname}: byte count {len(data)} != manifest {mbytes!r}")
         got_sha = hashlib.sha256(data).hexdigest()
-        if meta.get("sha256") != got_sha:
-            errors.append(f"profile/assets/fonts/{fname}: sha256 {got_sha[:12]} != manifest {str(meta.get('sha256'))[:12]}")
+        msha = meta.get("sha256")
+        if not isinstance(msha, str) or not _SHA256_RE.match(msha) or msha != got_sha:
+            errors.append(f"profile/assets/fonts/{fname}: sha256 {got_sha[:12]} != manifest {str(msha)[:12]}")
     for fname in CALIBER_TTFS_EXPECTED:
         data, f_err = _read_contained_bytes(fonts_dir / fname, root, f"profile/assets/fonts/{fname}")
         if f_err is not None or data is None:
@@ -368,89 +1269,301 @@ def _check_fonts(root: Path, assets: Path) -> list[str]:
             continue
         meta = ttfs_by_file.get(fname)
         if not meta:
-            errors.append(f"profile/assets/fonts/caliber-duo-font-manifest.json: missing entry for {fname}")
+            errors.append(f"{manifest_label}: missing entry for {fname}")
             continue
-        if meta.get("bytes") != len(data) or isinstance(meta.get("bytes"), bool):
-            errors.append(f"profile/assets/fonts/{fname}: byte count {len(data)} != manifest {meta.get('bytes')!r}")
+        mbytes = meta.get("bytes")
+        if isinstance(mbytes, bool) or not isinstance(mbytes, int) or mbytes != len(data):
+            errors.append(f"profile/assets/fonts/{fname}: byte count {len(data)} != manifest {mbytes!r}")
         got_sha = hashlib.sha256(data).hexdigest()
-        if meta.get("sha256") != got_sha:
-            errors.append(f"profile/assets/fonts/{fname}: sha256 {got_sha[:12]} != manifest {str(meta.get('sha256'))[:12]}")
+        msha = meta.get("sha256")
+        if not isinstance(msha, str) or not _SHA256_RE.match(msha) or msha != got_sha:
+            errors.append(f"profile/assets/fonts/{fname}: sha256 {got_sha[:12]} != manifest {str(msha)[:12]}")
+
     css_raw, c_err = _read_contained_bytes(fonts_dir / "caliber-duo.css", root, "profile/assets/fonts/caliber-duo.css")
     if c_err is not None or css_raw is None:
         errors.append(c_err or "profile/assets/fonts/caliber-duo.css: missing")
     else:
-        try:
-            css = _CSS_COMMENT_RE.sub("", css_raw.decode("utf-8"))
-        except UnicodeDecodeError as exc:
-            errors.append(f"profile/assets/fonts/caliber-duo.css: invalid UTF-8 ({exc})")
-        else:
-            if _CSS_BAD_RE.search(css):
-                errors.append("profile/assets/fonts/caliber-duo.css: forbidden @import, external/active URI, or escape")
-            if _CSS_URL_RE.search(_FONT_FACE_RE.sub("", css)):
-                errors.append("profile/assets/fonts/caliber-duo.css: url() forbidden outside @font-face")
-            blocks = _FONT_FACE_RE.findall(css)
-            urls = [next(g for g in m.groups() if g is not None) for blk in blocks for m in _CSS_URL_RE.finditer(blk)]
-            expected_urls = sorted(f"./{f}" for f in CALIBER_FONTS_EXPECTED)
-            if len(blocks) != len(CALIBER_FONTS_EXPECTED) or sorted(urls) != expected_urls:
-                errors.append(f"profile/assets/fonts/caliber-duo.css: @font-face urls {sorted(urls)} != {expected_urls}")
+        errors.extend(_check_css(css_raw))
     return errors
 
 
-def _check_readme(root: Path, assets: Path) -> list[str]:
+def _strip_html_comments(text: str) -> tuple[str, bool]:
+    out: list[str] = []
+    pos = 0
+    unclosed = False
+    while True:
+        start = text.find("<!--", pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        body_start = start + 4
+        if text[body_start:].startswith(">"):
+            pos = body_start + 1
+            continue
+        if text[body_start:].startswith("->"):
+            pos = body_start + 2
+            continue
+        end_std = text.find("-->", body_start)
+        end_bang = text.find("--!>", body_start)
+        if end_std == -1 and end_bang == -1:
+            unclosed = True
+            break
+        if end_std != -1 and (end_bang == -1 or end_std < end_bang):
+            pos = end_std + 3
+        else:
+            pos = end_bang + 4
+    return "".join(out), unclosed
+
+
+class _PictureParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.pictures: list[dict[str, object]] = []
+        self._stack: list[dict[str, object]] = []
+        self.unclosed = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        amap = {k.lower(): (v if v is not None else "") for k, v in attrs}
+        if t == "picture":
+            self._stack.append({"sources": [], "imgs": []})
+        elif self._stack:
+            if t == "source" and "srcset" in amap:
+                self._stack[-1]["sources"].append(amap["srcset"])  # type: ignore[union-attr]
+            elif t == "img":
+                self._stack[-1]["imgs"].append(amap)  # type: ignore[union-attr]
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "picture" and self._stack:
+            self.pictures.append(self._stack.pop())
+
+    def close(self) -> None:
+        super().close()
+        if self._stack:
+            self.unclosed = True
+
+
+def _resolve_asset_ref(ref: str, assets: Path, root: Path) -> Path | None:
+    if not ref or "\\" in ref:
+        return None
+    parts = ref.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    target = assets.joinpath(*parts)
+    if _has_parent_symlink(target, root) or not target.is_file():
+        return None
+    if not target.resolve().is_relative_to(assets.resolve()):
+        return None
+    return target
+
+
+def _unquote_stable(raw: str) -> str:
+    cur = raw
+    for _ in range(5):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _extract_svg_name_from_ref(ref: str) -> str | None:
+    raw = _unquote_stable(ref.strip())
+    m = _RAW_ASSET_URL_RE.fullmatch(raw)
+    if m:
+        return _unquote_stable(m.group(2))
+    lm = re.fullmatch(r"(?:\.\.?/|/)*(?:profile/)?assets/([A-Za-z0-9._/%-]+)", raw, re.I)
+    if lm:
+        return _unquote_stable(lm.group(1))
+    return None
+
+
+def _check_badge_token(tok: str) -> str | None:
+    t = _unquote_stable(tok).strip()
+    if not t:
+        return None
+    if re.fullmatch(r"(?:#)?[0-9a-fA-F]{3,8}", t):
+        h = t.lstrip("#").upper()
+        if len(h) in (3, 4):
+            norm = "".join(c * 2 for c in h[:3])
+            return f"disallowed hex #{norm}" if norm in BANNED_BADGE_HEXES else None
+        if len(h) in (6, 8):
+            if h[:6] in BANNED_BADGE_HEXES:
+                return f"disallowed hex #{h[:6]}"
+            if len(h) == 8 and h[2:] in BANNED_BADGE_HEXES:
+                return f"disallowed hex #{h[2:]}"
+        else:
+            return f"invalid hex color #{h}"
+        return None
+    if re.fullmatch(r"(?:rgba?|hsla?)", t, re.I):
+        return f"incomplete/invalid color function {t!r}"
+    cols, errs = _normalize_colors_with_alpha(t)
+    if errs:
+        return f"invalid color token {t!r}"
+    for hx, _ in cols:
+        bare = hx.lstrip("#")
+        if bare in BANNED_BADGE_HEXES:
+            return f"disallowed hex #{bare}"
+    return None
+
+
+def _check_shields_url(url: str) -> list[str]:
+    errors: list[str] = []
+    clean = html.unescape(url)
+    sp = urlsplit(clean)
+    path = _unquote_stable(sp.path)
+    path_no_ext = re.sub(r"\.(?:svg|png|json|gif)$", "", path, flags=re.I)
+    last_seg = path_no_ext.rsplit("/", 1)[-1]
+    if "-" in last_seg:
+        tail = last_seg.rsplit("-", 1)[-1]
+        bad = _check_badge_token(tail)
+        if bad:
+            errors.append(f"profile/README.md: shields badge uses {bad}")
+    for m in re.finditer(r"(?:#|%23)([0-9a-fA-F]{3,8})(?![0-9a-fA-F])", path_no_ext, re.I):
+        bad = _check_badge_token(m.group(1))
+        if bad:
+            errors.append(f"profile/README.md: shields badge uses {bad}")
+    qs = parse_qs(sp.query, keep_blank_values=True)
+    for qk, qvals in qs.items():
+        if qk.lower() in _BADGE_COLOR_PARAMS:
+            for qv in qvals:
+                bad = _check_badge_token(qv)
+                if bad:
+                    errors.append(f"profile/README.md: shields badge {qk} uses {bad}")
+    return errors
+
+
+def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, float]]) -> list[str]:
     errors: list[str] = []
     readme = root / "profile" / "README.md"
     raw, err = _read_contained_bytes(readme, root, "profile/README.md")
     if err is not None or raw is None:
         return [err or "profile/README.md: missing"]
-    text = raw.decode("utf-8")
-    if "automa-test" in text.casefold():
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [f"profile/README.md: invalid UTF-8 ({exc})"]
+    unesc = html.unescape(text)
+    unq = _unquote_stable(unesc)
+    if "automa-test" in text.casefold() or "automa-test" in unesc.casefold():
         errors.append("profile/README.md: forbidden legacy AUTOMA-TEST string")
-    if _STALE_EXT_LOCKUP_RE.search(text):
+    if _STALE_EXT_LOCKUP_RE.search(text) or _STALE_EXT_LOCKUP_RE.search(unq):
         errors.append("profile/README.md: stale external AutomatestHQ/shaft lockup URL")
-    for hm in _HEX_RE.finditer(text):
-        hx = _norm_hex(hm.group(1))
-        if hx in BANNED_LEGACY_HEXES:
-            errors.append(f"profile/README.md: banned legacy hex {hx}")
-    for url in _SHIELDS_URL_RE.findall(text):
-        for hx in BANNED_BADGE_HEXES:
-            if re.search(rf"(?:-|(?:label)?color=(?:%23|#)?){re.escape(hx)}(?:[0-9a-f]{{2}})?(?:\.(?:svg|png)\b|[?&\"')\s]|$)", url, re.I):
-                errors.append(f"profile/README.md: shields badge uses disallowed hex #{hx}")
+    for err_msg in _scan_text_hexes("profile/README.md", text, BANNED_LEGACY_HEXES):
+        errors.append(err_msg)
+    if unesc != text:
+        for err_msg in _scan_text_hexes("profile/README.md", unesc, BANNED_LEGACY_HEXES):
+            if err_msg not in errors:
+                errors.append(err_msg)
+    seen_shields: set[str] = set()
+    shields_candidates = list(_SHIELDS_URL_RE.findall(text)) + list(_SHIELDS_URL_RE.findall(unesc))
+    for am in re.finditer(r"""\b(?:src|href|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)')""", unesc, re.I):
+        aval = am.group(1) if am.group(1) is not None else am.group(2)
+        if "img.shields.io" in aval.lower():
+            shields_candidates.extend(
+                c.strip().split()[0] if am.group(0).lower().startswith("srcset") else c.strip()
+                for c in (aval.split(",") if am.group(0).lower().startswith("srcset") else [aval])
+                if "img.shields.io" in c.lower()
+            )
+    for lm in re.finditer(r"<((?:https?:)?//(?:www\.)?img\.shields\.io/[^>]*)>", unesc, re.I):
+        shields_candidates.append(lm.group(1).strip())
+    for url in shields_candidates:
+        if url not in seen_shields:
+            seen_shields.add(url)
+            errors.extend(_check_shields_url(url))
+
+    stripped_html, unclosed_comment = _strip_html_comments(text)
+    if unclosed_comment:
+        errors.append("profile/README.md: unclosed HTML comment")
     for name in REQUIRED_TITLE_CASE:
-        if name not in text:
+        if name not in stripped_html:
             errors.append(f"profile/README.md: missing Space-Separated Title Case name {name!r}")
-    prose = _MD_URL_RE.sub("", text)
+    prose = _MD_URL_RE.sub("", stripped_html)
     for bad in FORBIDDEN_PASCAL_CASE:
         if bad in prose:
             errors.append(f"profile/README.md: legacy PascalCase product name {bad!r}")
-    for m in _RAW_ASSET_URL_RE.finditer(text):
-        ref, fname = m.group(1), m.group(2)
+
+    for m in _RAW_ASSET_URL_RE.finditer(unesc):
+        ref, rel = m.group(1), _unquote_stable(m.group(2))
         if ref != "main":
-            errors.append(f"profile/README.md: raw asset URL uses non-main ref {ref!r} for {fname}")
-        if not (assets / fname).is_file():
-            errors.append(f"profile/README.md: broken raw asset reference {fname}")
-    for m in _LOCAL_ASSET_RE.finditer(_MD_URL_RE.sub("", text)):
-        fname = m.group(1)
-        if not (assets / fname).is_file():
-            errors.append(f"profile/README.md: broken local asset reference {fname}")
+            errors.append(f"profile/README.md: raw asset URL uses non-main ref {ref!r} for {rel}")
+        if _resolve_asset_ref(rel, assets, root) is None:
+            errors.append(f"profile/README.md: broken or escaped raw asset reference {rel}")
+    for m in _LOCAL_ASSET_RE.finditer(_MD_URL_RE.sub("", unesc)):
+        rel = _unquote_stable(m.group(1))
+        if _resolve_asset_ref(rel, assets, root) is None:
+            errors.append(f"profile/README.md: broken or escaped local asset reference {rel}")
+
+    pic_parser = _PictureParser()
+    pic_parser.feed(stripped_html)
+    pic_parser.close()
+    if pic_parser.unclosed:
+        errors.append("profile/README.md: unclosed <picture> tag")
+    for pic in pic_parser.pictures:
+        imgs: list[dict[str, str]] = pic["imgs"]  # type: ignore[assignment]
+        sources: list[str] = pic["sources"]  # type: ignore[assignment]
+        if not imgs:
+            errors.append("profile/README.md: <picture> missing fallback <img>")
+            continue
+        for img in imgs:
+            w_s = img.get("width", "").strip()
+            h_s = img.get("height", "").strip()
+            if not _POS_INT_RE.match(w_s) or not _POS_INT_RE.match(h_s) or len(w_s) > 9 or len(h_s) > 9:
+                errors.append(f"profile/README.md: <picture> <img> must have positive integer width/height, got {w_s!r}x{h_s!r}")
+                continue
+            iw, ih = int(w_s), int(h_s)
+            img_ratio = iw / ih
+            src_name = _extract_svg_name_from_ref(img.get("src", ""))
+            checked_svgs: list[str] = []
+            if src_name and src_name in svg_dims:
+                checked_svgs.append(src_name)
+            for ss in sources:
+                for cand in ss.split(","):
+                    ss_tok = cand.strip().split()[0] if cand.strip() else ""
+                    ss_name = _extract_svg_name_from_ref(ss_tok)
+                    if ss_name and ss_name in svg_dims and ss_name not in checked_svgs:
+                        checked_svgs.append(ss_name)
+            if not checked_svgs:
+                errors.append(f"profile/README.md: <picture> <img> src {img.get('src', '')!r} does not resolve to known SVG lockup")
+                continue
+            for sname in checked_svgs:
+                sw, sh = svg_dims[sname]
+                svg_ratio = sw / sh
+                if abs(img_ratio - svg_ratio) / svg_ratio > 0.02:
+                    errors.append(
+                        f"profile/README.md: <picture> <img> {iw}x{ih} ratio {img_ratio:.4f} mismatches {sname} ratio {svg_ratio:.4f}"
+                    )
     return errors
 
 
 def check_repo(root: Path) -> list[str]:
-    assets = root / "profile" / "assets"
-    if assets.is_symlink() or not assets.is_dir() or not assets.resolve().is_relative_to(root):
+    profile = root / "profile"
+    assets = profile / "assets"
+    if _has_parent_symlink(assets, root) or not assets.is_dir() or not assets.resolve().is_relative_to(root.resolve()):
         return ["profile/assets: missing, symlink, or escapes repo root"]
     errors: list[str] = []
-    found_svgs = sorted(p.name for p in assets.iterdir() if p.suffix.lower() == ".svg")
+    for entry in sorted(assets.rglob("*")):
+        if entry.is_symlink():
+            errors.append(f"profile/assets/{entry.relative_to(assets).as_posix()}: unexpected symlink")
+    found_svgs = sorted(p.name for p in assets.iterdir() if p.suffix.lower() == ".svg" and not p.is_symlink())
     if found_svgs != sorted(WIDE_LOCKUPS):
         errors.append(f"profile/assets: SVG set {found_svgs} != {sorted(WIDE_LOCKUPS)}")
+    svg_dims: dict[str, tuple[float, float]] = {}
     for fname, (product, aria) in sorted(WIDE_LOCKUPS.items()):
         raw, err = _read_contained_bytes(assets / fname, root, f"profile/assets/{fname}")
         if err is not None or raw is None:
             errors.append(err or f"profile/assets/{fname}: missing")
             continue
-        errors.extend(_check_svg(f"profile/assets/{fname}", raw, product, aria, "dark" in fname))
+        svg_errs, dims = _check_svg(f"profile/assets/{fname}", raw, product, aria, "dark" in fname)
+        errors.extend(svg_errs)
+        if dims is not None and dims[0] > 0 and dims[1] > 0:
+            svg_dims[fname] = dims
     errors.extend(_check_fonts(root, assets))
-    errors.extend(_check_readme(root, assets))
+    errors.extend(_check_readme(root, assets, svg_dims))
     return errors
 
 
