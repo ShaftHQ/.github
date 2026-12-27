@@ -2,10 +2,12 @@
 """Negative and positive unit tests for check_brand_assets.py (ShaftHQ/.github#4)."""
 from __future__ import annotations
 
+import contextlib
 import json
 import shutil
 import tempfile
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 
 import check_brand_assets as mod
@@ -19,6 +21,13 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         dst = Path(td.name) / "repo"
         shutil.copytree(REPO_ROOT / "profile", dst / "profile")
         return td, dst
+
+    @contextlib.contextmanager
+    def _temp_repo(self) -> Iterator[Path]:
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "repo"
+            shutil.copytree(REPO_ROOT / "profile", dst / "profile")
+            yield dst
 
     def _mutate(self, root: Path, rel: str, fn) -> None:
         p = root / rel
@@ -95,15 +104,13 @@ class BrandAssetsHardeningTests(unittest.TestCase):
     # --- P2-2: 4/8-digit hex + CSS functional colors ---
     def test_svg_8digit_and_rgb_and_4digit_colors_rejected(self) -> None:
         for bad in ("#06080DFF", "#C4162AFF", "rgb(6, 8, 13)", "rgba(196, 22, 42, 0.9)", "#526378FF"):
-            with self.subTest(bad=bad):
-                td, root = self._copy_repo()
+            with self.subTest(bad=bad), self._temp_repo() as root:
                 self._mutate(
                     root,
                     "profile/assets/shaft-lockup-light.svg",
                     lambda s, b=bad: s.replace('fill="#181D27"', f'fill="{b}"'),
                 )
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(errs, f"expected rejection for {bad}")
 
     def test_svg_style_rgb_and_shaft_526378_rejected(self) -> None:
@@ -119,11 +126,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
 
     def test_readme_8digit_and_rgb_legacy_hex_rejected(self) -> None:
         for snippet in ("#06080DFF", "rgb(6, 8, 13)", "rgba(255, 59, 77, 1)"):
-            with self.subTest(snippet=snippet):
-                td, root = self._copy_repo()
+            with self.subTest(snippet=snippet), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, sn=snippet: s + f"\n<!-- {sn} -->\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(errs, f"expected rejection for {snippet}")
 
     # --- P2-3: geometry checks ---
@@ -210,11 +215,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "https://img.shields.io/badge/test-00796B.json",
         ]
         for url in urls:
-            with self.subTest(url=url):
-                td, root = self._copy_repo()
+            with self.subTest(url=url), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, u=url: s + f"\n![b]({u})\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("shields badge" in e for e in errs), errs)
 
     # --- P2-6: case-insensitive URLs, /profile/assets, stale http/github.com/raw, symlinks, nested fonts ---
@@ -245,11 +248,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "http://raw.githubusercontent.com/AutomatestHQ/shaft/main/shaft-lockup-light.svg",
             "https://github.com/AutomatestHQ/shaft/raw/main/shaft-lockup-dark.svg",
         ):
-            with self.subTest(url=url):
-                td, root = self._copy_repo()
+            with self.subTest(url=url), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, u=url: s + f"\n{u}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("stale external" in e for e in errs), errs)
 
     def test_non_svg_symlink_escape_rejected(self) -> None:
@@ -343,15 +344,13 @@ class BrandAssetsHardeningTests(unittest.TestCase):
 
     def test_svg_backslash_and_file_ftp_vbscript_rejected(self) -> None:
         for attr_val in (r"fill: \75rl(x)", "file:///etc/passwd", "ftp://example.com", "vbscript:x"):
-            with self.subTest(attr_val=attr_val):
-                td, root = self._copy_repo()
+            with self.subTest(attr_val=attr_val), self._temp_repo() as root:
                 self._mutate(
                     root,
                     "profile/assets/shaft-lockup-light.svg",
                     lambda s, av=attr_val: s.replace('role="img"', f'role="img" style="{av}"'),
                 )
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(errs, f"expected rejection for {attr_val}")
 
     def test_strict_cursor_path_parser_rejects_junk_and_bad_commas(self) -> None:
@@ -427,11 +426,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             ('fill="#FFFFFF" stroke=', 'style="fill: #00335C !important; fill: #FFFFFF" stroke='),
         ]
         for old, new in cases:
-            with self.subTest(new=new):
-                td, root = self._copy_repo()
+            with self.subTest(new=new), self._temp_repo() as root:
                 self._mutate(root, "profile/assets/shaft-lockup-dark.svg", lambda s, o=old, n=new: s.replace(o, n))
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(errs, f"expected rejection for {new}")
 
     def test_r1_nested_svg_and_style_transform_d_clip_rejected(self) -> None:
@@ -449,11 +446,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             ('fill="#FFFFFF" stroke=', 'fill="#FFFFFF" visibility="collapse" stroke='),
         ]
         for old, new in cases:
-            with self.subTest(new=new):
-                td, root = self._copy_repo()
+            with self.subTest(new=new), self._temp_repo() as root:
                 self._mutate(root, "profile/assets/shaft-lockup-dark.svg", lambda s, o=old, n=new: s.replace(o, n, 1))
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(errs, f"expected rejection for {new}")
 
     def test_r1_invalid_root_group_stroke_width_no_crash(self) -> None:
@@ -461,11 +456,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             ('aria-label="SHAFT Engine"', 'aria-label="SHAFT Engine" stroke-width="inherit"'),
             ('<g transform="translate(24,24) scale(0.1875)">', '<g transform="translate(24,24) scale(0.1875)" stroke-width="abc">'),
         ):
-            with self.subTest(repl=repl):
-                td, root = self._copy_repo()
+            with self.subTest(repl=repl), self._temp_repo() as root:
                 self._mutate(root, "profile/assets/shaft-lockup-light.svg", lambda s, t=target, r=repl: s.replace(t, r, 1))
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("stroke-width" in e for e in errs), errs)
 
     def test_r1_shields_rgb_parens_protocol_relative_entity_and_5digit_rejected(self) -> None:
@@ -480,11 +473,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "![b](https://img.shields.io&#x2f;badge/a-b-00796B)",
         ]
         for md in urls:
-            with self.subTest(md=md):
-                td, root = self._copy_repo()
+            with self.subTest(md=md), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, m=md: s + f"\n{m}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("shields badge" in e for e in errs), errs)
 
     def test_r1_asset_url_encoding_traversal_stale_and_nested_symlink(self) -> None:
@@ -498,11 +489,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "https://raw.githubusercontent.com/AutomatestHQ/shaft/main/shaft%2Dlockup%2Dlight.svg",
         ]
         for sn in snippets:
-            with self.subTest(sn=sn):
-                td, root = self._copy_repo()
+            with self.subTest(sn=sn), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(errs, f"expected rejection for {sn}")
 
         td_sym, root_sym = self._copy_repo()
@@ -588,15 +577,13 @@ class BrandAssetsHardeningTests(unittest.TestCase):
 
     def test_r2_picture_huge_dimensions_rejected_no_crash(self) -> None:
         for huge in ("9" * 400, "9" * 5000):
-            with self.subTest(digits=len(huge)):
-                td, root = self._copy_repo()
+            with self.subTest(digits=len(huge)), self._temp_repo() as root:
                 self._mutate(
                     root,
                     "profile/README.md",
                     lambda s, h=huge: s.replace('width="449"', f'width="{h}"'),
                 )
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("positive integer" in e for e in errs), errs)
 
     def test_r2_non_finite_transform_overflow_rejected(self) -> None:
@@ -604,11 +591,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             ('aria-label="SHAFT Engine"', 'aria-label="SHAFT Engine" transform="scale(1e200) scale(1e200)"'),
             ('fill="#00335C" d=', 'fill="#00335C" transform="scale(1e200) scale(1e200)" d='),
         ):
-            with self.subTest(target=target):
-                td, root = self._copy_repo()
+            with self.subTest(target=target), self._temp_repo() as root:
                 self._mutate(root, "profile/assets/shaft-lockup-dark.svg", lambda s, t=target, r=repl: s.replace(t, r, 1))
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("non-finite" in e or "geometry" in e for e in errs), errs)
 
     def test_r2_css_l2_individual_transform_and_hiding_style_props_rejected(self) -> None:
@@ -621,15 +606,13 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "mask-image: linear-gradient(transparent, transparent)",
             "content-visibility: hidden",
         ):
-            with self.subTest(st=st):
-                td, root = self._copy_repo()
+            with self.subTest(st=st), self._temp_repo() as root:
                 self._mutate(
                     root,
                     "profile/assets/shaft-lockup-dark.svg",
                     lambda s, prop=st: s.replace('fill="#FFFFFF" stroke=', f'fill="#FFFFFF" style="{prop}" stroke=', 1),
                 )
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("style property" in e for e in errs), errs)
 
     def test_r2_shields_spaced_rgb_hsl_in_html_and_angle_md_rejected(self) -> None:
@@ -642,11 +625,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             'https://img.shields.io&#x2f;badge/a-b-blue?color=rgb(196, 22, 42)',
         ]
         for sn in snippets:
-            with self.subTest(sn=sn):
-                td, root = self._copy_repo()
+            with self.subTest(sn=sn), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("shields badge" in e for e in errs), errs)
         self.assertIsNotNone(mod._check_badge_token("rgb"))
 
@@ -660,15 +641,13 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "rgb(255px, 255px, 255px)",
             "rgb (255, 255, 255)",
         ):
-            with self.subTest(bad_fill=bad_fill):
-                td, root = self._copy_repo()
+            with self.subTest(bad_fill=bad_fill), self._temp_repo() as root:
                 self._mutate(
                     root,
                     "profile/assets/shaft-lockup-dark.svg",
                     lambda s, bf=bad_fill: s.replace('fill="#FFFFFF" stroke=', f'fill="{bf}" stroke=', 1),
                 )
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("white emblem tile" in e for e in errs), errs)
 
     def test_p3_2_raw_url_unq_and_local_asset_prefix_segments_rejected(self) -> None:
@@ -685,11 +664,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             ("[x](<foo/assets/missing.svg>)", "broken or escaped"),
         ]
         for sn, needle in cases:
-            with self.subTest(sn=sn):
-                td, root = self._copy_repo()
+            with self.subTest(sn=sn), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any(needle in e for e in errs), errs)
 
     def test_p3_3_picture_img_srcset_ratio_mismatch_rejected(self) -> None:
@@ -701,15 +678,13 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             'srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-light.svg 2x" srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg 1x" width="449" height="100">',
         ]
         for repl in cases:
-            with self.subTest(repl=repl):
-                td, root = self._copy_repo()
+            with self.subTest(repl=repl), self._temp_repo() as root:
                 self._mutate(
                     root,
                     "profile/README.md",
                     lambda s, r=repl: s.replace('width="449" height="100">', r, 1),
                 )
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("ratio" in e for e in errs), errs)
 
     def test_p3_4_forbidden_pascal_case_html_entity_rejected(self) -> None:
@@ -748,11 +723,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "![b](https://img.shields.io/badge/a-b-blue?logoColor=TEAL)",
         ]
         for sn in snippets:
-            with self.subTest(sn=sn):
-                td, root = self._copy_repo()
+            with self.subTest(sn=sn), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("shields badge" in e for e in errs), errs)
 
     def test_p3_6_css_root_extra_not_counted_as_root(self) -> None:
@@ -787,13 +760,11 @@ class BrandAssetsHardeningTests(unittest.TestCase):
 
     def test_p3_8_nested_non_symlink_extra_svg_rejected(self) -> None:
         for rel in ("sub/rogue.svg", "sub/.svg"):
-            with self.subTest(rel=rel):
-                td, root = self._copy_repo()
+            with self.subTest(rel=rel), self._temp_repo() as root:
                 target = root / "profile" / "assets" / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text('<svg xmlns="http://www.w3.org/2000/svg"/>', encoding="utf-8")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any(rel in e for e in errs), errs)
 
     # --- Issue #8: residual P3 hardening ---
@@ -809,11 +780,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "//127.0.0.1/my%20dir/assets/logo.svg",
         ]
         for sn in ok_snippets:
-            with self.subTest(ok=sn):
-                td, root = self._copy_repo()
+            with self.subTest(ok=sn), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertEqual(errs, [], errs)
 
         bad_cases = [
@@ -823,11 +792,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             ("//raw.githubusercontent.com/ShaftHQ/.github/dev/profile/assets/shaft-lockup-light.svg", "non-main ref"),
         ]
         for sn, needle in bad_cases:
-            with self.subTest(bad=sn):
-                td, root = self._copy_repo()
+            with self.subTest(bad=sn), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any(needle in e for e in errs), errs)
 
     def test_issue8_2_extract_svg_name_percent20_srcset_ratio_mismatch_rejected(self) -> None:
@@ -843,15 +810,13 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             'srcset="foo%20bar/../profile/assets/automatest-lockup-light.svg?v=1 2x" width="449" height="100">',
         ]
         for repl in cases:
-            with self.subTest(repl=repl):
-                td, root = self._copy_repo()
+            with self.subTest(repl=repl), self._temp_repo() as root:
                 self._mutate(
                     root,
                     "profile/README.md",
                     lambda s, r=repl: s.replace('width="449" height="100">', r, 1),
                 )
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("ratio" in e for e in errs), errs)
 
     def test_issue8_3_shields_escapes_nested_url_unbalanced_paren_and_suffixes(self) -> None:
@@ -896,11 +861,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             + ")",
         ]
         for sn in bad_snippets:
-            with self.subTest(bad=sn):
-                td, root = self._copy_repo()
+            with self.subTest(bad=sn), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("shields badge" in e for e in errs), errs)
 
         ok_snippets = [
@@ -908,11 +871,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "![b](https://img.shields.io/badge/a-b-005596?url=https://img.shields.io/badge/c-d-00335C)",
         ]
         for sn in ok_snippets:
-            with self.subTest(ok=sn):
-                td, root = self._copy_repo()
+            with self.subTest(ok=sn), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertEqual(errs, [], errs)
 
     def test_issue8_4_html5_tab_and_newline_entities_case_sensitive(self) -> None:
@@ -930,11 +891,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "![b](https://img.shields.io/badge/a-b-00&Tab;796B)",
             "![b](https://img.shields.io/badge/a-b-00&#Xa;796B)",
         ):
-            with self.subTest(sn=sn):
-                td, root = self._copy_repo()
+            with self.subTest(sn=sn), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("shields badge" in e for e in errs), errs)
 
     def test_issue8_5_preexisting_inline_html_zwsp_css_comment_root_and_named_colors(self) -> None:
@@ -949,33 +908,27 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "foo/https://ChaosEngine",
             '<img alt="Chaos&#x200b;Engine" src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg">',
         ):
-            with self.subTest(pascal=sn):
-                td, root = self._copy_repo()
+            with self.subTest(pascal=sn), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("ChaosEngine" in e for e in errs), errs)
 
         for ok_blk in (
             "<p>Chaos</p><p>Engine</p>",
             "<center>Chaos</center><center>Engine</center>",
         ):
-            with self.subTest(ok_blk=ok_blk):
-                td_blk, root_blk = self._copy_repo()
+            with self.subTest(ok_blk=ok_blk), self._temp_repo() as root_blk:
                 self._mutate(root_blk, "profile/README.md", lambda s, x=ok_blk: s + f"\n{x}\n")
                 errs_blk = mod.check_repo(root_blk)
-                td_blk.cleanup()
                 self.assertEqual(errs_blk, [])
 
         for css_ok in (
             ":root/*x*/-extra { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
             ":root .child { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
         ):
-            with self.subTest(css_ok=css_ok):
-                td, root = self._copy_repo()
+            with self.subTest(css_ok=css_ok), self._temp_repo() as root:
                 self._mutate(root, "profile/assets/fonts/caliber-duo.css", lambda s, c=css_ok: s + f"\n{c}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertEqual(errs, [], errs)
 
         for css_dup in (
@@ -983,15 +936,13 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             ":root/*x*/.dark { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
             ":root/*x*/[data-theme='dark'] { --caliber-font-mono: 'IBM Plex Mono', monospace; }",
         ):
-            with self.subTest(css_dup=css_dup):
-                td_dup, root_dup = self._copy_repo()
+            with self.subTest(css_dup=css_dup), self._temp_repo() as root_dup:
                 self._mutate(
                     root_dup,
                     "profile/assets/fonts/caliber-duo.css",
                     lambda s, c=css_dup: s + f"\n{c}\n",
                 )
                 errs_dup = mod.check_repo(root_dup)
-                td_dup.cleanup()
                 self.assertTrue(any("--caliber-font-mono" in e for e in errs_dup), errs_dup)
 
         for sn in (
@@ -1002,12 +953,27 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             "![b](https://img.shields.io/badge/a-b-firebrick)",
             "![b](https://img.shields.io/badge/a-b-blue?color=aquamarine)",
         ):
-            with self.subTest(named=sn):
-                td, root = self._copy_repo()
+            with self.subTest(named=sn), self._temp_repo() as root:
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
-                td.cleanup()
                 self.assertTrue(any("shields badge" in e for e in errs), errs)
+
+    def test_temp_repo_cleans_up_on_exception_in_subtest(self) -> None:
+        captured: list[Path] = []
+        subtest_case = self
+
+        class _Probe(unittest.TestCase):
+            def runTest(self) -> None:
+                with self.subTest(case="boom"), subtest_case._temp_repo() as root:
+                    captured.append(root)
+                    self.assertTrue(root.exists())
+                    self.fail("boom")
+
+        result = unittest.TestResult()
+        _Probe().run(result)
+        self.assertEqual(len(result.failures), 1)
+        self.assertEqual(len(captured), 1)
+        self.assertFalse(captured[0].parent.exists())
 
 
 if __name__ == "__main__":
