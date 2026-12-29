@@ -14,7 +14,7 @@
 
 </div>
 
-All active open-source test automation, AI agent engineering, and mobile terminal projects originally hosted under **ShaftHQ** now live under **[AutomatestHQ](https://github.com/AutomatestHQ)** as part of **[Automatest](https://www.automatest.org/)**.
+All active open-source test automation, AI agent engineering, mobile/VR, and studio projects originally hosted under **ShaftHQ** now live under **[AutomatestHQ](https://github.com/AutomatestHQ)** as part of **[Automatest](https://www.automatest.org/)** (Caliber Design System v2.1).
 
 ## Active Repositories & Unified Documentation
 
@@ -25,6 +25,7 @@ All active open-source test automation, AI agent engineering, and mobile termina
 | **Chaos Terminal** (Zero-trust mTLS Android terminal & workstation daemon) | [`AutomatestHQ/chaos-terminal`](https://github.com/AutomatestHQ/chaos-terminal) | [docs.automatest.org](https://docs.automatest.org/) · [automatest.org](https://www.automatest.org/) |
 | **Chaos Control** (Zero-trust multi-device execution plane) | [`AutomatestHQ/chaos-control`](https://github.com/AutomatestHQ/chaos-control) | [automatest.org](https://www.automatest.org/) |
 | **Chaos Cut** (Deterministic motion graphics & video QA studio) | [`AutomatestHQ/chaos-cut`](https://github.com/AutomatestHQ/chaos-cut) | [automatest.org](https://www.automatest.org/) |
+| **Chaos VR** (Open-source Cardboard VR cinema & 120 Hz ATW compositor) | [`AutomatestHQ/chaos-vr`](https://github.com/AutomatestHQ/chaos-vr) | [ADRs](https://github.com/AutomatestHQ/chaos-vr/tree/main/docs/adr) · [automatest.org](https://www.automatest.org/) |
 | **Chaos Hub** (Self-hosted multi-agent team brain & policy appliance) | On-Prem Enterprise ([inquire](mailto:info@automatest.org)) | [automatest.org](https://www.automatest.org/) |
 
 ## Zero-Breakage Compatibility Guarantee

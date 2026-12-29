@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate ShaftHQ/.github Caliber Duo v1.0.0 lockups, fonts, and profile README contracts."""
+"""Validate ShaftHQ/.github Caliber v2.1 / Caliber Duo v1.0.0 lockups, fonts, and profile README contracts."""
 from __future__ import annotations
 
 import argparse
@@ -44,6 +44,15 @@ BANNED_BADGE_NAMES = frozenset({
     "firebrick",
 })
 BANNED_CSS_HEXES = BANNED_LEGACY_HEXES | frozenset({"#526378", "#C4162A"})
+SHAFT_ALLOWED_SVG_HEXES = frozenset({
+    "#00335C", "#005596", "#0F172A", "#64748B", "#FFFFFF",
+    "#CBD5E1", "#334155", "#181D27", "#F8FAFC",
+})
+AUTOMATEST_ALLOWED_SVG_HEXES = SHAFT_ALLOWED_SVG_HEXES | frozenset({"#C4162A"})
+ALLOWED_SVG_HEXES_BY_PRODUCT: dict[str, frozenset[str]] = {
+    "shaft": SHAFT_ALLOWED_SVG_HEXES,
+    "automatest": AUTOMATEST_ALLOWED_SVG_HEXES,
+}
 
 WIDE_LOCKUP_H = 240.0
 WIDE_LOCKUPS: dict[str, tuple[str, str]] = {
@@ -51,6 +60,23 @@ WIDE_LOCKUPS: dict[str, tuple[str, str]] = {
     "shaft-lockup-dark.svg": ("shaft", "SHAFT Engine"),
     "automatest-lockup-light.svg": ("automatest", "Automatest"),
     "automatest-lockup-dark.svg": ("automatest", "Automatest"),
+}
+WIDE_LOCKUP_SHA256: dict[str, str] = {
+    "shaft-lockup-light.svg": "16d5f67048f94b813ba0de93fbd79231a1bf57f6b14941f6c87cd5aa7dcddcc1",
+    "shaft-lockup-dark.svg": "4f185e6d8ae594f1611780a99f75f8a5bb242be0937c19ef8163c5c60eec277f",
+    "automatest-lockup-light.svg": "391592bca84ac5137d9760aba8f7526f706037901b46d66d1842db01b7c2b717",
+    "automatest-lockup-dark.svg": "ab0d500a43564bee8b356f97e42d5cef49416a8e669c37ac15375d37c749c8fd",
+}
+CANONICAL_MANIFEST_NAMES: dict[str, str] = {
+    "automatest": "Automatest",
+    "shaft": "SHAFT Engine",
+    "chaos-engine": "Chaos Engine",
+    "chaos-terminal": "Chaos Terminal",
+    "chaos-control": "Chaos Control",
+    "chaos-cut": "Chaos Cut",
+    "chaos-hub": "Chaos Hub",
+    "omg": "One More Game",
+    "chaos-vr": "Chaos VR",
 }
 CALIBER_FONTS_EXPECTED: tuple[str, ...] = (
     "CaliberDisplay-Bold.woff2",
@@ -87,13 +113,16 @@ REQUIRED_TITLE_CASE: tuple[str, ...] = (
     "Chaos Terminal",
     "Chaos Control",
     "Chaos Cut",
+    "Chaos VR",
     "Chaos Hub",
 )
 FORBIDDEN_PASCAL_CASE: tuple[str, ...] = (
+    "AutomaTest",
     "ChaosEngine",
     "ChaosTerminal",
     "ChaosControl",
     "ChaosCut",
+    "ChaosVR",
     "ChaosHub",
     "ShaftEngine",
 )
@@ -822,13 +851,19 @@ def _resolve_paint(raw: str | None, inherited: str, cur_color: str) -> str:
 def _check_svg_color_list(label: str, raw: str, product: str, errors: list[str]) -> list[tuple[str, float]]:
     pairs, errs = _normalize_colors_with_alpha(raw)
     errors.extend(f"{label}: {ce}" for ce in errs)
+    v = (raw or "").strip()
+    if v and v.lower() not in ("none", "transparent", "currentcolor", "inherit") and not pairs and not errs:
+        errors.append(f"{label}: {product} SVG uses disallowed named/unrecognized color {v!r}")
+    allowed = ALLOWED_SVG_HEXES_BY_PRODUCT.get(product)
     for hx, _ in pairs:
         if hx in BANNED_LEGACY_HEXES:
             errors.append(f"{label}: banned legacy hex {hx}")
-        if product == "shaft" and hx in ("#C4162A", "#526378"):
+        elif product == "shaft" and hx in ("#C4162A", "#526378"):
             errors.append(f"{label}: shaft SVG must not contain {hx}")
         elif product == "automatest" and hx == "#526378":
             errors.append(f"{label}: automatest SVG must not contain {hx}")
+        elif allowed is not None and hx not in allowed:
+            errors.append(f"{label}: {product} SVG uses off-palette hex {hx}")
     return pairs
 
 
@@ -1257,6 +1292,19 @@ def _check_fonts(root: Path, assets: Path) -> list[str]:
     ):
         if manifest.get(mk) != mv:
             errors.append(f"{manifest_label}: {mk}={manifest.get(mk)!r} != {mv!r}")
+    naming = manifest.get("namingAndCasingRule")
+    if not isinstance(naming, dict):
+        errors.append(f"{manifest_label}: namingAndCasingRule must be an object")
+    else:
+        if naming.get("policy") != "space-separated-title-case-everywhere":
+            errors.append(
+                f"{manifest_label}: namingAndCasingRule.policy={naming.get('policy')!r} != 'space-separated-title-case-everywhere'"
+            )
+        cnames = naming.get("canonicalNames")
+        if cnames != CANONICAL_MANIFEST_NAMES:
+            errors.append(
+                f"{manifest_label}: namingAndCasingRule.canonicalNames mismatch ({cnames!r} != {CANONICAL_MANIFEST_NAMES!r})"
+            )
 
     fonts_list = manifest.get("fonts")
     by_file: dict[str, dict[str, object]] = {}
@@ -1689,10 +1737,10 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
         errors.append("profile/README.md: forbidden legacy AUTOMA-TEST string")
     if _STALE_EXT_LOCKUP_RE.search(text) or _STALE_EXT_LOCKUP_RE.search(unq):
         errors.append("profile/README.md: stale external AutomatestHQ/shaft lockup URL")
-    for err_msg in _scan_text_hexes("profile/README.md", text, BANNED_LEGACY_HEXES):
+    for err_msg in _scan_text_hexes("profile/README.md", text, BANNED_CSS_HEXES):
         errors.append(err_msg)
     if unesc != text:
-        for err_msg in _scan_text_hexes("profile/README.md", unesc, BANNED_LEGACY_HEXES):
+        for err_msg in _scan_text_hexes("profile/README.md", unesc, BANNED_CSS_HEXES):
             if err_msg not in errors:
                 errors.append(err_msg)
     unesc_shields = html.unescape(_TAB_ENTITY_RE.sub("", text))
@@ -1721,14 +1769,14 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
     stripped_html, unclosed_comment = _strip_html_comments(text)
     if unclosed_comment:
         errors.append("profile/README.md: unclosed HTML comment")
-    for name in REQUIRED_TITLE_CASE:
-        if name not in stripped_html:
-            errors.append(f"profile/README.md: missing Space-Separated Title Case name {name!r}")
     prose = _strip_invisible_format(_EXT_URL_RE.sub("", html.unescape(stripped_html)))
     prose_ext = _ProseExtractor()
     prose_ext.feed(_EXT_URL_RE.sub("", stripped_html))
     prose_ext.close()
     prose_plain = _strip_invisible_format("".join(prose_ext.parts))
+    for name in REQUIRED_TITLE_CASE:
+        if not re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", prose_plain):
+            errors.append(f"profile/README.md: missing Space-Separated Title Case name {name!r}")
     for bad in FORBIDDEN_PASCAL_CASE:
         if bad in prose or bad in prose_plain:
             errors.append(f"profile/README.md: legacy PascalCase product name {bad!r}")
@@ -1825,6 +1873,13 @@ def check_repo(root: Path) -> list[str]:
             continue
         svg_errs, dims = _check_svg(f"profile/assets/{fname}", raw, product, aria, "dark" in fname)
         errors.extend(svg_errs)
+        expected_sha = WIDE_LOCKUP_SHA256.get(fname)
+        if expected_sha is None:
+            errors.append(f"profile/assets/{fname}: missing canonical lockup sha256 pin")
+        else:
+            got_sha = hashlib.sha256(raw).hexdigest()
+            if got_sha != expected_sha:
+                errors.append(f"profile/assets/{fname}: lockup sha256 {got_sha[:12]} != canonical {expected_sha[:12]}")
         if dims is not None and dims[0] > 0 and dims[1] > 0:
             svg_dims[fname] = dims
     errors.extend(_check_fonts(root, assets))
@@ -1832,17 +1887,108 @@ def check_repo(root: Path) -> list[str]:
     return errors
 
 
+def check_brain_parity(root: Path, brain_dir: Path) -> list[str]:
+    """Verify byte-for-byte SHA-256 parity with AutomatestHQ/automatest-brain lockups, fonts, and caliber-v2.json."""
+    errors: list[str] = []
+    if not brain_dir.is_dir():
+        return [f"brain-dir: missing directory {brain_dir}"]
+    assets = root / "profile" / "assets"
+    for fname in sorted(WIDE_LOCKUPS):
+        local_raw, l_err = _read_contained_bytes(assets / fname, root, f"profile/assets/{fname}")
+        brain_raw, b_err = _read_contained_bytes(
+            brain_dir / "brand" / "caliber-v2" / "lockups" / fname,
+            brain_dir,
+            f"brain/brand/caliber-v2/lockups/{fname}",
+        )
+        if l_err:
+            errors.append(l_err)
+            continue
+        if b_err or local_raw is None or brain_raw is None:
+            errors.append(b_err or f"brain/brand/caliber-v2/lockups/{fname}: missing")
+            continue
+        l_sha = hashlib.sha256(local_raw).hexdigest()
+        b_sha = hashlib.sha256(brain_raw).hexdigest()
+        if l_sha != b_sha:
+            errors.append(f"brain parity: profile/assets/{fname} sha256 {l_sha[:12]} != brain {b_sha[:12]}")
+
+    font_files = sorted(
+        set(CALIBER_FONTS_EXPECTED) | set(CALIBER_TTFS_EXPECTED) | {"caliber-duo.css", "caliber-duo-font-manifest.json"}
+    )
+    for fname in font_files:
+        local_raw, l_err = _read_contained_bytes(assets / "fonts" / fname, root, f"profile/assets/fonts/{fname}")
+        brain_raw, b_err = _read_contained_bytes(
+            brain_dir / "brand" / "caliber-v2" / "fonts" / fname,
+            brain_dir,
+            f"brain/brand/caliber-v2/fonts/{fname}",
+        )
+        if l_err:
+            errors.append(l_err)
+            continue
+        if b_err or local_raw is None or brain_raw is None:
+            errors.append(b_err or f"brain/brand/caliber-v2/fonts/{fname}: missing")
+            continue
+        l_sha = hashlib.sha256(local_raw).hexdigest()
+        b_sha = hashlib.sha256(brain_raw).hexdigest()
+        if l_sha != b_sha:
+            errors.append(f"brain parity: profile/assets/fonts/{fname} sha256 {l_sha[:12]} != brain {b_sha[:12]}")
+
+    spec_raw, s_err = _read_contained_bytes(
+        brain_dir / "brand" / "automatest" / "caliber-v2.json",
+        brain_dir,
+        "brain/brand/automatest/caliber-v2.json",
+    )
+    if s_err or spec_raw is None:
+        errors.append(s_err or "brain/brand/automatest/caliber-v2.json: missing")
+        return errors
+    try:
+        spec = json.loads(spec_raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return errors + [f"brain/brand/automatest/caliber-v2.json: unreadable ({exc})"]
+    partition = spec.get("color_partition_law") if isinstance(spec, dict) else None
+    if not isinstance(partition, dict):
+        return errors + ["brain/brand/automatest/caliber-v2.json: missing color_partition_law"]
+    partition_errs: list[str] = []
+    for key in ("shaft_forbidden_hexes", "automatest_forbidden_hexes", "legacy_forbidden_hexes"):
+        if not isinstance(partition.get(key), list):
+            partition_errs.append(f"brain/brand/automatest/caliber-v2.json: {key} must be a list")
+    if partition_errs:
+        return errors + partition_errs
+    shaft_forb = {str(x).upper() for x in partition["shaft_forbidden_hexes"]}
+    if not {"#C4162A", "#526378"}.issubset(shaft_forb):
+        errors.append(f"brain parity: caliber-v2.json shaft_forbidden_hexes missing #C4162A/#526378 ({sorted(shaft_forb)})")
+    auto_forb = {str(x).upper() for x in partition["automatest_forbidden_hexes"]}
+    if not {"#526378", "#474747"}.issubset(auto_forb):
+        errors.append(f"brain parity: caliber-v2.json automatest_forbidden_hexes missing #526378/#474747 ({sorted(auto_forb)})")
+    legacy_forb = frozenset(str(x).upper() for x in partition["legacy_forbidden_hexes"])
+    missing_legacy = sorted(legacy_forb - BANNED_LEGACY_HEXES)
+    if missing_legacy:
+        errors.append(f"brain parity: BANNED_LEGACY_HEXES missing caliber-v2.json entries {missing_legacy}")
+    return errors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[2])
+    ap.add_argument(
+        "--brain-dir",
+        type=Path,
+        default=None,
+        help="Optional local AutomatestHQ/automatest-brain checkout to verify live SHA-256 & caliber-v2.json parity.",
+    )
     args = ap.parse_args()
-    errors = check_repo(args.root.resolve())
+    repo_root = args.root.resolve()
+    errors = check_repo(repo_root)
+    if args.brain_dir is not None:
+        errors.extend(check_brain_parity(repo_root, args.brain_dir.resolve()))
     if errors:
         print(f"BRAND_ASSETS_FAIL ({len(errors)}):", file=sys.stderr)
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
-    print("BRAND_ASSETS_PASS: Caliber Duo v1.0.0 lockups, 4-WOFF2 + 4-TTF suite, manifest/CSS & profile/README.md verified.")
+    parity = "brain parity verified" if args.brain_dir is not None else "brain parity skipped; pass --brain-dir"
+    print(
+        f"BRAND_ASSETS_PASS: Caliber v2.1 / Caliber Duo v1.0.0 lockups, 4-WOFF2 + 4-TTF suite, manifest/CSS & profile/README.md verified ({parity})."
+    )
     return 0
 
 

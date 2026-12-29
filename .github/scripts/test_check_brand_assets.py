@@ -111,7 +111,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                     lambda s, b=bad: s.replace('fill="#181D27"', f'fill="{b}"'),
                 )
                 errs = mod.check_repo(root)
-                self.assertTrue(errs, f"expected rejection for {bad}")
+                self.assertTrue(any("lockup sha256" not in e for e in errs), f"expected semantic rejection for {bad}: {errs}")
 
     def test_svg_style_rgb_and_shaft_526378_rejected(self) -> None:
         td, root = self._copy_repo()
@@ -351,7 +351,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                     lambda s, av=attr_val: s.replace('role="img"', f'role="img" style="{av}"'),
                 )
                 errs = mod.check_repo(root)
-                self.assertTrue(errs, f"expected rejection for {attr_val}")
+                self.assertTrue(any("lockup sha256" not in e for e in errs), f"expected semantic rejection for {attr_val}: {errs}")
 
     def test_strict_cursor_path_parser_rejects_junk_and_bad_commas(self) -> None:
         for bad_d in ("M 0 0; L 10 10", "M 0,,0 L 10 10", "M 0 0 L 10", "M 0 0 Z 5", "M 0 0,"):
@@ -429,7 +429,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             with self.subTest(new=new), self._temp_repo() as root:
                 self._mutate(root, "profile/assets/shaft-lockup-dark.svg", lambda s, o=old, n=new: s.replace(o, n))
                 errs = mod.check_repo(root)
-                self.assertTrue(errs, f"expected rejection for {new}")
+                self.assertTrue(any("lockup sha256" not in e for e in errs), f"expected semantic rejection for {new}: {errs}")
 
     def test_r1_nested_svg_and_style_transform_d_clip_rejected(self) -> None:
         nested_svg = (
@@ -449,7 +449,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             with self.subTest(new=new), self._temp_repo() as root:
                 self._mutate(root, "profile/assets/shaft-lockup-dark.svg", lambda s, o=old, n=new: s.replace(o, n, 1))
                 errs = mod.check_repo(root)
-                self.assertTrue(errs, f"expected rejection for {new}")
+                self.assertTrue(any("lockup sha256" not in e for e in errs), f"expected semantic rejection for {new}: {errs}")
 
     def test_r1_invalid_root_group_stroke_width_no_crash(self) -> None:
         for target, repl in (
@@ -957,6 +957,155 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                 self._mutate(root, "profile/README.md", lambda s, x=sn: s + f"\n{x}\n")
                 errs = mod.check_repo(root)
                 self.assertTrue(any("shields badge" in e for e in errs), errs)
+
+    # --- Issue #14: Caliber v2.1 parity (Chaos VR naming, strict palette, lockup SHA-256 & brain parity) ---
+    def test_caliber_v21_chaos_vr_title_case_and_pascal_case_enforced(self) -> None:
+        for repl in ("VR Suite", "Chaos VRoom", '<img alt="Chaos VR" src="https://example.com/a.png">'):
+            with self.subTest(repl=repl), self._temp_repo() as root:
+                self._mutate(root, "profile/README.md", lambda s, r=repl: s.replace("Chaos VR", r))
+                errs = mod.check_repo(root)
+                self.assertTrue(any("Chaos VR" in e for e in errs), errs)
+
+        for bad in ("ChaosVR", "Chaos&#x56;R", "Chaos<span></span>VR", "AutomaTest"):
+            with self.subTest(bad=bad), self._temp_repo() as root:
+                self._mutate(root, "profile/README.md", lambda s, b=bad: s + f"\n{b}\n")
+                errs = mod.check_repo(root)
+                self.assertTrue(any("legacy PascalCase" in e for e in errs), errs)
+
+        for bad_html in ('<span style="color:#C4162A">SHAFT</span>', '<span style="color:#526378">SHAFT</span>'):
+            with self.subTest(bad_html=bad_html), self._temp_repo() as root:
+                self._mutate(root, "profile/README.md", lambda s, h=bad_html: s + f"\n{h}\n")
+                errs = mod.check_repo(root)
+                self.assertTrue(any("banned hex" in e for e in errs), errs)
+
+    def test_caliber_v21_manifest_canonical_names_and_policy_enforced(self) -> None:
+        with self._temp_repo() as root:
+            mp = root / "profile/assets/fonts/caliber-duo-font-manifest.json"
+            data = json.loads(mp.read_text(encoding="utf-8"))
+            del data["namingAndCasingRule"]["canonicalNames"]["chaos-vr"]
+            mp.write_text(json.dumps(data), encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("canonicalNames" in e for e in errs), errs)
+
+        with self._temp_repo() as root:
+            mp = root / "profile/assets/fonts/caliber-duo-font-manifest.json"
+            data = json.loads(mp.read_text(encoding="utf-8"))
+            data["namingAndCasingRule"]["canonicalNames"]["chaos-vr"] = "ChaosVR"
+            mp.write_text(json.dumps(data), encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("canonicalNames" in e for e in errs), errs)
+
+        with self._temp_repo() as root:
+            mp = root / "profile/assets/fonts/caliber-duo-font-manifest.json"
+            data = json.loads(mp.read_text(encoding="utf-8"))
+            data["namingAndCasingRule"]["policy"] = "camelCase"
+            mp.write_text(json.dumps(data), encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("namingAndCasingRule.policy" in e for e in errs), errs)
+
+        for bad_rule in (None, "invalid", []):
+            with self.subTest(bad_rule=bad_rule), self._temp_repo() as root:
+                mp = root / "profile/assets/fonts/caliber-duo-font-manifest.json"
+                data = json.loads(mp.read_text(encoding="utf-8"))
+                if bad_rule is None:
+                    del data["namingAndCasingRule"]
+                else:
+                    data["namingAndCasingRule"] = bad_rule
+                mp.write_text(json.dumps(data), encoding="utf-8")
+                errs = mod.check_repo(root)
+                self.assertTrue(any("namingAndCasingRule must be an object" in e for e in errs), errs)
+
+    def test_caliber_v21_strict_palette_named_colors_and_lockup_sha256_enforced(self) -> None:
+        for svg_rel, bad_hex in (
+            ("profile/assets/shaft-lockup-light.svg", "#3C8527"),
+            ("profile/assets/shaft-lockup-dark.svg", "#FF00FF"),
+            ("profile/assets/automatest-lockup-light.svg", "#3C8527"),
+            ("profile/assets/automatest-lockup-dark.svg", "#3C8527"),
+        ):
+            with self.subTest(svg=svg_rel, bad_hex=bad_hex), self._temp_repo() as root:
+                self._mutate(root, svg_rel, lambda s, h=bad_hex: s.replace('fill="#005596"', f'fill="{h}"', 1))
+                errs = mod.check_repo(root)
+                self.assertTrue(any("off-palette hex" in e for e in errs), errs)
+
+        for named in ("crimson", "teal", "red", "black"):
+            with self.subTest(named=named), self._temp_repo() as root:
+                self._mutate(
+                    root,
+                    "profile/assets/shaft-lockup-light.svg",
+                    lambda s, c=named: s.replace('fill="#005596"', f'fill="{c}"', 1),
+                )
+                errs = mod.check_repo(root)
+                self.assertTrue(any("named/unrecognized color" in e for e in errs), errs)
+
+        with self._temp_repo() as root:
+            self._mutate(root, "profile/assets/shaft-lockup-light.svg", lambda s: s + "\n")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("lockup sha256" in e for e in errs), errs)
+
+    def test_caliber_v21_brain_parity_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing_dir = Path(td) / "does-not-exist"
+            self.assertTrue(any("missing directory" in e for e in mod.check_brain_parity(REPO_ROOT, missing_dir)))
+
+            brain = Path(td) / "brain"
+            shutil.copytree(REPO_ROOT / "profile/assets/fonts", brain / "brand/caliber-v2/fonts")
+            lockups = brain / "brand/caliber-v2/lockups"
+            lockups.mkdir(parents=True)
+            for fname in mod.WIDE_LOCKUPS:
+                shutil.copy2(REPO_ROOT / "profile/assets" / fname, lockups / fname)
+            spec_path = brain / "brand/automatest/caliber-v2.json"
+            spec_path.parent.mkdir(parents=True)
+            base_spec = {
+                "color_partition_law": {
+                    "shaft_forbidden_hexes": ["#C4162A", "#526378"],
+                    "automatest_forbidden_hexes": ["#526378", "#474747"],
+                    "legacy_forbidden_hexes": sorted(mod.BANNED_LEGACY_HEXES),
+                }
+            }
+            spec_path.write_text(json.dumps(base_spec), encoding="utf-8")
+            self.assertEqual(mod.check_brain_parity(REPO_ROOT, brain), [])
+
+            # Simultaneous lockup/font drift + caliber-v2.json drift must report BOTH (no early-return masking)
+            (lockups / "shaft-lockup-dark.svg").write_text("drift", encoding="utf-8")
+            spec_both = {
+                "color_partition_law": {
+                    "shaft_forbidden_hexes": ["#526378"],
+                    "automatest_forbidden_hexes": ["#526378"],
+                    "legacy_forbidden_hexes": sorted(mod.BANNED_LEGACY_HEXES) + ["#ABCDEF"],
+                }
+            }
+            spec_path.write_text(json.dumps(spec_both), encoding="utf-8")
+            errs_both = mod.check_brain_parity(REPO_ROOT, brain)
+            self.assertTrue(any("shaft-lockup-dark.svg" in e for e in errs_both), errs_both)
+            self.assertTrue(any("shaft_forbidden_hexes" in e for e in errs_both), errs_both)
+            self.assertTrue(any("automatest_forbidden_hexes" in e for e in errs_both), errs_both)
+            self.assertTrue(any("#ABCDEF" in e for e in errs_both), errs_both)
+            shutil.copy2(REPO_ROOT / "profile/assets/shaft-lockup-dark.svg", lockups / "shaft-lockup-dark.svg")
+            spec_path.write_text(json.dumps(base_spec), encoding="utf-8")
+
+            # Font manifest, CSS, WOFF2, and TTF drift detected
+            for font_file in (
+                "caliber-duo-font-manifest.json",
+                "caliber-duo.css",
+                "CaliberDisplay-Bold.woff2",
+                "CaliberDisplay-Bold.ttf",
+            ):
+                with self.subTest(font_file=font_file):
+                    fp = brain / "brand/caliber-v2/fonts" / font_file
+                    fp.write_bytes(b"corrupted")
+                    errs_f = mod.check_brain_parity(REPO_ROOT, brain)
+                    self.assertTrue(any(font_file in e for e in errs_f), errs_f)
+                    shutil.copy2(REPO_ROOT / "profile/assets/fonts" / font_file, fp)
+
+            # Malformed / missing caliber-v2.json and invalid schema handled cleanly
+            spec_path.write_text("{not-json", encoding="utf-8")
+            self.assertTrue(any("unreadable" in e for e in mod.check_brain_parity(REPO_ROOT, brain)))
+            spec_path.write_text(json.dumps({"color_partition_law": "bad"}), encoding="utf-8")
+            self.assertTrue(any("missing color_partition_law" in e for e in mod.check_brain_parity(REPO_ROOT, brain)))
+            spec_path.write_text(json.dumps({"color_partition_law": {"shaft_forbidden_hexes": "bad"}}), encoding="utf-8")
+            self.assertTrue(any("must be a list" in e for e in mod.check_brain_parity(REPO_ROOT, brain)))
+            spec_path.unlink()
+            self.assertTrue(any("caliber-v2.json" in e for e in mod.check_brain_parity(REPO_ROOT, brain)))
 
     def test_temp_repo_cleans_up_on_exception_in_subtest(self) -> None:
         captured: list[Path] = []
