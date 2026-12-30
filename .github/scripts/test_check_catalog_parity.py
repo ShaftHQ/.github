@@ -176,6 +176,29 @@ class CatalogParityTests(unittest.TestCase):
             errs = mod.check_repo(root)
             self.assertTrue(any("duplicate JSON key" in e for e in errs), errs)
 
+    def test_adv_r2_nested_badge_link_in_table_and_fnmatch_ruleset_exclude(self) -> None:
+        # P1-1: nested [![b](img)](evil) inside product table cell caught
+        with self._temp_repo() as root:
+            rd = root / "profile" / "README.md"
+            rd.write_text(
+                rd.read_text(encoding="utf-8").replace(
+                    "[`AutomatestHQ/chaos-cut`](https://github.com/AutomatestHQ/chaos-cut)",
+                    "[`AutomatestHQ/chaos-cut`](https://github.com/AutomatestHQ/chaos-cut) [![b](https://img.shields.io/badge/a-b-005596?labelColor=0F172A)](https://evil.example/)",
+                ),
+                encoding="utf-8",
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("Chaos Cut" in e and "repo column links" in e for e in errs), errs)
+
+        # P2-7: fnmatch exclude glob covering refs/heads/main caught
+        with self._temp_repo() as root:
+            rs = root / ".github/rulesets/main-brand-assets.json"
+            data = json.loads(rs.read_text(encoding="utf-8"))
+            data["conditions"]["ref_name"]["exclude"] = ["refs/heads/m*"]
+            rs.write_text(json.dumps(data), encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("exclude must not exempt default branch" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

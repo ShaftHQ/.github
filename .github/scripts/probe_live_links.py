@@ -43,7 +43,8 @@ _EXTRA_BLOCKED_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ..
     ipaddress.ip_network("64:ff9b:1::/48"),     # RFC 8215 local-use NAT64
 )
 
-_MD_LINK_OR_IMG_RE = re.compile(r"(!?)\[[^\]]*\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
+_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
+_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
 _MD_REF_DEF_RE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(\S+)")
 _MD_AUTOLINK_RE = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]*:[^>\s]+)>")
 _SVG_DOCTYPE_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
@@ -522,7 +523,8 @@ def _classify_external_url(raw: str, *, is_image: bool) -> tuple[str | None, str
     except (ProbeError, ValueError) as exc:
         return None, f"SSRF_REJECT: malformed URL {s!r} ({exc})"
     host = (sp.hostname or "").rstrip(".").lower()
-    if is_image and sp.scheme.lower() == "https" and host in BADGE_ONLY_IMG_HOSTS:
+    if is_image and host in BADGE_ONLY_IMG_HOSTS:
+        validate_url(clean, ProbeConfig(allowed_hosts=BADGE_ONLY_IMG_HOSTS))
         return None, None
     return clean, None
 
@@ -582,14 +584,27 @@ def extract_probe_targets(root: Path) -> tuple[tuple[str, str, int], list[str], 
         mref = _MD_REF_DEF_RE.match(line_no_code)
         if mref:
             raw_links.append(_extract_markdown_target(mref.group(1)))
-        for lm in _MD_LINK_OR_IMG_RE.finditer(line_no_code):
-            target = _extract_markdown_target(lm.group(2))
-            if lm.group(1) == "!":
-                raw_img_srcs.append(target)
-            else:
-                raw_links.append(target)
+        # Extract Markdown images first and replace with placeholder so nested [![alt](img)](url) exposes outer link.
+        work = line_no_code
+        while True:
+            found_img = False
+
+            def _cap_img(match: re.Match[str]) -> str:
+                nonlocal found_img
+                found_img = True
+                raw_img_srcs.append(_extract_markdown_target(match.group(1)))
+                return "img"
+
+            work = _MD_IMG_RE.sub(_cap_img, work)
+            if not found_img:
+                break
+        for lm in _MD_LINK_RE.finditer(work):
+            raw_links.append(_extract_markdown_target(lm.group(1)))
         for am in _MD_AUTOLINK_RE.finditer(line_no_code):
             raw_links.append(am.group(1).strip())
+
+    if in_fence:
+        raise ProbeError("profile/README.md: unclosed Markdown fenced code block")
 
     full_prose = "\n".join(prose_lines)
     if "<" in full_prose:
@@ -618,7 +633,7 @@ def extract_probe_targets(root: Path) -> tuple[tuple[str, str, int], list[str], 
             raise ProbeError(err)
         if clean_src is None:
             continue
-        if clean_src.startswith(RAW_ASSET_PREFIX) and clean_src.lower().endswith(".svg"):
+        if clean_src.startswith(RAW_ASSET_PREFIX) and urlsplit(clean_src).path.lower().endswith(".svg"):
             svg_urls_set.add(clean_src)
         elif clean_src not in seen_links:
             seen_links.add(clean_src)

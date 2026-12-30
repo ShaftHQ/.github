@@ -516,6 +516,75 @@ jobs:
             errs_dup = mod.check_repo(root)
             self.assertTrue(any("duplicate JSON key" in e for e in errs_dup), errs_dup)
 
+    def test_adv_r2_nested_md_link_with_dup_tojson_inputs_fnmatch_and_empty_pr_contexts(self) -> None:
+        # P1-1: nested [![b](img)](javascript:alert(1)) in SUPPORT.md rejected
+        with self._temp_repo() as root:
+            sp = root / "SUPPORT.md"
+            sp.write_text(
+                sp.read_text(encoding="utf-8")
+                + "\n[![b](https://img.shields.io/badge/a-b-005596)](javascript:alert(1))\n",
+                encoding="utf-8",
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("disallowed link scheme" in e for e in errs), errs)
+
+        # P2-4, P2-5, P2-8: duplicate persist-credentials, multiline flow with:, toJSON(inputs), duplicate jobs/job-id
+        wf = """name: R2Bypasses
+on: [pull_request]
+permissions: { contents: read }
+jobs:
+  j1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          persist-credentials: true
+      - run: echo '${{ toJSON(inputs) }}'
+      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with: {
+          script: "console.log('hi')"
+        }
+  j1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo dup
+jobs:
+  j2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo dup-jobs
+"""
+        _, errs_wf = mod._parse_workflow(wf, "r2.yml")
+        self.assertTrue(any("duplicate 'with' key 'persist-credentials'" in e for e in errs_wf), errs_wf)
+        self.assertTrue(any("persist-credentials: false" in e for e in errs_wf), errs_wf)
+        self.assertTrue(any("unsafe shell interpolation" in e for e in errs_wf), errs_wf)
+        self.assertTrue(any("unsupported or multiline flow-style 'with:'" in e for e in errs_wf), errs_wf)
+        self.assertTrue(any("duplicate job id 'j1'" in e for e in errs_wf), errs_wf)
+        self.assertTrue(any("duplicate top-level 'jobs:'" in e for e in errs_wf), errs_wf)
+
+        # P2-6, P2-7, P3-11: empty PR contexts fails ruleset check, fnmatch exclude fails, quoted dependabot version fails
+        with self._temp_repo() as root:
+            wf_path = root / ".github/workflows/brand-assets.yml"
+            wf_path.write_text(
+                wf_path.read_text(encoding="utf-8").replace("  pull_request:\n", ""),
+                encoding="utf-8",
+            )
+            rs = root / ".github/rulesets/main-brand-assets.json"
+            data = json.loads(rs.read_text(encoding="utf-8"))
+            data["conditions"]["ref_name"]["exclude"] = ["refs/heads/m*"]
+            rs.write_text(json.dumps(data), encoding="utf-8")
+            dep = root / ".github/dependabot.yml"
+            dep.write_text(dep.read_text(encoding="utf-8").replace("version: 2", 'version: "2"'), encoding="utf-8")
+
+            errs_all = mod.check_repo(root)
+            self.assertTrue(any("not found in workflow jobs" in e for e in errs_all), errs_all)
+            self.assertTrue(any("exclude' must not exempt default branch" in e for e in errs_all), errs_all)
+            self.assertTrue(any("'version' must be 2" in e for e in errs_all), errs_all)
+
 
 if __name__ == "__main__":
     unittest.main()

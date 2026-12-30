@@ -326,6 +326,30 @@ class LiveLinkProbeTests(unittest.TestCase):
                 mod.fetch_url(f"{base}/no-loc", self._test_config())
             self.assertIn("missing Location", str(ctx_noloc.exception))
 
+    def test_adv_r2_nested_badge_link_unclosed_fence_badge_hygiene_and_svg_query(self) -> None:
+        # P1-1: nested [![alt](badge)](https://evil.example/) must catch outer URL
+        # P2-2: unclosed fenced code block must fail
+        # P2-3: badge image with userinfo/non-443 port must fail
+        cases = (
+            ("[![b](https://img.shields.io/badge/a-b-005596?labelColor=0F172A)](https://evil.example/pwn)", "SSRF_REJECT"),
+            ("```bash\n[Evil](https://evil.example/)\n", "unclosed Markdown fenced code block"),
+            ("![b](https://user:pass@img.shields.io:8443/badge/a-b-005596)", "SSRF_REJECT"),
+        )
+        for sn, needle in cases:
+            with self.subTest(needle=needle), self._temp_repo() as root:
+                rd = root / "profile" / "README.md"
+                rd.write_text(rd.read_text(encoding="utf-8") + f"\n{sn}\n", encoding="utf-8")
+                errs = mod.check_offline_contract(root)
+                self.assertTrue(any(needle in e for e in errs), errs)
+
+        # P3-10: SVG with query string classified as SVG URL
+        with self._temp_repo() as root:
+            rd = root / "profile" / "README.md"
+            qurl = "https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg?v=1"
+            rd.write_text(rd.read_text(encoding="utf-8") + f'\n<img src="{qurl}" alt="q">\n', encoding="utf-8")
+            _, svgs, _ = mod.extract_probe_targets(root)
+            self.assertIn(qurl, svgs)
+
 
 if __name__ == "__main__":
     unittest.main()

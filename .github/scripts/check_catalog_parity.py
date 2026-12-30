@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import html
 import json
 import re
@@ -259,7 +260,14 @@ class _HtmlExtractor(HTMLParser):
 
 def _extract_cell_links(cell: str) -> set[str]:
     urls: set[str] = set()
-    for _, raw in _MD_LINK_RE.findall(cell):
+    # Replace nested ![alt](img) spans so [![alt](img)](target) exposes the outer link target.
+    work = cell
+    while True:
+        replaced, count = _MD_IMG_RE.subn("img", work)
+        work = replaced
+        if count == 0:
+            break
+    for _, raw in _MD_LINK_RE.findall(work):
         urls.add(_extract_md_target(raw))
     for raw in _MD_AUTOLINK_RE.findall(cell):
         urls.add(raw.strip())
@@ -546,7 +554,10 @@ def _check_single_ruleset_parity(rs_path: Path, root: Path) -> list[str]:
     exc = ref_name.get("exclude", []) if isinstance(ref_name, dict) else []
     if not isinstance(inc, list) or not ({"refs/heads/main", "~DEFAULT_BRANCH"} & set(inc)):
         errors.append(f"{label}: ruleset must protect default branch ('refs/heads/main' or '~DEFAULT_BRANCH')")
-    if isinstance(exc, list) and (FORBIDDEN_MAIN_EXCLUDES & set(exc)):
+    if isinstance(exc, list) and any(
+        isinstance(pat, str) and (pat in FORBIDDEN_MAIN_EXCLUDES or fnmatch.fnmatchcase("refs/heads/main", pat))
+        for pat in exc
+    ):
         errors.append(f"{label}: ruleset exclude must not exempt default branch ({exc!r})")
 
     rules = data.get("rules")

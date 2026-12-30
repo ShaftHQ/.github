@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import html
 import json
 import re
@@ -21,7 +22,7 @@ UNTRUSTED_RUN_EXPR_RE = re.compile(
     r"|github\s*(?:\.\s*head_ref|\[\s*['\"]head_ref['\"]\s*\])"
     r"|github\s*(?:\.\s*ref_name|\[\s*['\"]ref_name['\"]\s*\])"
     r"|inputs\s*(?:\.|\[)"
-    r"|tojson\s*\(\s*github\s*\))",
+    r"|tojson\s*\(\s*(?:github|inputs)\s*\))",
     re.IGNORECASE,
 )
 FORBIDDEN_MAIN_EXCLUDES = frozenset({"refs/heads/main", "~DEFAULT_BRANCH", "refs/heads/*", "*", "~ALL"})
@@ -109,7 +110,8 @@ CLOSING_VERB_NUMERIC_ISSUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-MD_LINK_OR_IMG_RE = re.compile(r"!?\[([^\]]*)\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
+MD_IMG_RE = re.compile(r"!\[[^\]]*\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
+MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
 MD_REF_DEF_RE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(\S+)")
 MD_AUTOLINK_RE = re.compile(r"<((?:https?|mailto|javascript|vbscript|data|file):[^>\s]+)>", re.IGNORECASE)
 RAW_URL_RE = re.compile(r"https?://[^\s)>'\"]+", re.IGNORECASE)
@@ -307,13 +309,19 @@ def _validate_flow_step_obj(obj_str: str, comment: str, label: str, lineno: int,
                 if not w_bal:
                     errors.append(f"{label}:{lineno}: unbalanced flow-style 'with:' mapping")
                     continue
+                w_seen: set[str] = set()
                 for we in w_entries:
                     wkv = _split_yaml_kv(we)
                     if wkv:
-                        if wkv[0] == "persist-credentials" and _unquote_yaml_scalar(wkv[1]).lower() == "false":
-                            persist_false = True
+                        if wkv[0] in w_seen:
+                            errors.append(f"{label}:{lineno}: duplicate 'with' key '{wkv[0]}'")
+                        w_seen.add(wkv[0])
+                        if wkv[0] == "persist-credentials":
+                            persist_false = _unquote_yaml_scalar(wkv[1]).lower() == "false"
                         elif wkv[0] == "script":
                             _scan_run_expressions(_unquote_yaml_scalar(wkv[1]), label, lineno, errors)
+            else:
+                errors.append(f"{label}:{lineno}: unsupported flow-style 'with:' value '{ev}'")
     if checkout_seen and not persist_false:
         errors.append(f"{label}:{lineno}: actions/checkout must set `persist-credentials: false`")
 
@@ -461,6 +469,8 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
     in_top_permissions = False
     in_on = False
 
+    seen_jobs_key = False
+    seen_job_ids: set[str] = set()
     in_jobs = False
     current_job_id: str | None = None
     current_job_display_name: str | None = None
@@ -475,6 +485,7 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
     steps_key_indent = -1
     step_item_indent: int | None = None
     step_seen_keys: set[str] = set()
+    step_with_seen_keys: set[str] = set()
     step_checkout_line: int | None = None
     step_in_with = False
     step_with_indent = -1
@@ -508,7 +519,7 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
         plain_run_buf = []
 
     def _finalize_step() -> None:
-        nonlocal step_seen_keys, step_checkout_line, step_in_with, step_with_indent, step_with_child_indent
+        nonlocal step_seen_keys, step_with_seen_keys, step_checkout_line, step_in_with, step_with_indent, step_with_child_indent
         nonlocal step_persist_credentials_false
         _flush_plain_run()
         if step_checkout_line is not None and not step_persist_credentials_false:
@@ -516,6 +527,7 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
                 f"{label}:{step_checkout_line}: actions/checkout must set `persist-credentials: false`"
             )
         step_seen_keys = set()
+        step_with_seen_keys = set()
         step_checkout_line = None
         step_in_with = False
         step_with_indent = -1
@@ -614,8 +626,14 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
                 elif re.search(r"\bpull_request_target\b", top_kv[1]):
                     errors.append(f"{label}:{lineno}: forbidden high-risk trigger 'pull_request_target'")
                 continue
-            if top_kv is not None and top_kv[0] == "jobs" and not top_kv[1]:
-                in_jobs = True
+            if top_kv is not None and top_kv[0] == "jobs":
+                if seen_jobs_key:
+                    errors.append(f"{label}:{lineno}: duplicate top-level 'jobs:' key")
+                seen_jobs_key = True
+                if top_kv[1]:
+                    errors.append(f"{label}:{lineno}: flow-style top-level 'jobs:' is not allowed")
+                else:
+                    in_jobs = True
                 continue
             elif in_jobs:
                 _flush_block_scalar()
@@ -635,6 +653,9 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
                         f"{label}:{lineno}: flow-style or inline job mapping '{jkv[0]}' is not allowed"
                     )
                     continue
+                if jkv[0] in seen_job_ids:
+                    errors.append(f"{label}:{lineno}: duplicate job id '{jkv[0]}'")
+                seen_job_ids.add(jkv[0])
                 current_job_indent = indent
                 _flush_block_scalar()
                 _finalize_job()
@@ -736,8 +757,11 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
             if step_with_child_indent is None:
                 step_with_child_indent = key_indent
             if key_indent == step_with_child_indent and skv is not None:
-                if skv[0] == "persist-credentials" and _unquote_yaml_scalar(skv[1]).lower() == "false":
-                    step_persist_credentials_false = True
+                if skv[0] in step_with_seen_keys:
+                    errors.append(f"{label}:{lineno}: duplicate 'with' key '{skv[0]}'")
+                step_with_seen_keys.add(skv[0])
+                if skv[0] == "persist-credentials":
+                    step_persist_credentials_false = _unquote_yaml_scalar(skv[1]).lower() == "false"
                 elif skv[0] == "script":
                     if _is_block_scalar_header(line_body):
                         block_scalar_parent_indent = key_indent
@@ -790,10 +814,15 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
                     for we in w_entries:
                         wkv = _split_yaml_kv(we)
                         if wkv:
-                            if wkv[0] == "persist-credentials" and _unquote_yaml_scalar(wkv[1]).lower() == "false":
-                                step_persist_credentials_false = True
+                            if wkv[0] in step_with_seen_keys:
+                                errors.append(f"{label}:{lineno}: duplicate 'with' key '{wkv[0]}'")
+                            step_with_seen_keys.add(wkv[0])
+                            if wkv[0] == "persist-credentials":
+                                step_persist_credentials_false = _unquote_yaml_scalar(wkv[1]).lower() == "false"
                             elif wkv[0] == "script":
                                 _scan_run_expressions(_unquote_yaml_scalar(wkv[1]), label, lineno, errors)
+            else:
+                errors.append(f"{label}:{lineno}: unsupported or multiline flow-style 'with:' value '{skv[1]}'")
             continue
 
         if _is_block_scalar_header(line_body):
@@ -917,7 +946,7 @@ def check_rulesets(root: Path, workflow_contexts: set[str], require_rulesets: bo
                 )
             if not isinstance(exc, list) or not all(isinstance(x, str) for x in exc):
                 errors.append(f"{label}: 'conditions.ref_name.exclude' must be a list of strings")
-            elif FORBIDDEN_MAIN_EXCLUDES & set(exc):
+            elif any(pat in FORBIDDEN_MAIN_EXCLUDES or fnmatch.fnmatchcase("refs/heads/main", pat) for pat in exc):
                 errors.append(f"{label}: 'conditions.ref_name.exclude' must not exempt default branch ({exc!r})")
 
         rules = data.get("rules")
@@ -974,7 +1003,7 @@ def check_rulesets(root: Path, workflow_contexts: set[str], require_rulesets: bo
                         errors.append(
                             f"{label}: rules[{idx}].required_status_checks[{cidx}].context must be a non-empty string"
                         )
-                    elif workflow_contexts and ctx not in workflow_contexts:
+                    elif (require_rulesets or workflow_contexts) and ctx not in workflow_contexts:
                         errors.append(
                             f"{label}: rules[{idx}].required_status_checks[{cidx}].context '{ctx}' not found in workflow jobs {sorted(workflow_contexts)}"
                         )
@@ -1043,7 +1072,7 @@ def check_dependabot(root: Path) -> list[str]:
             if k == "version":
                 if version_val is not None:
                     errors.append(f"{DEPENDABOT_PATH}:{lineno}: duplicate top-level key 'version'")
-                version_val = _unquote_yaml_scalar(rhs)
+                version_val = rhs.strip()
             elif k == "updates":
                 if seen_updates:
                     errors.append(f"{DEPENDABOT_PATH}:{lineno}: duplicate top-level key 'updates'")
@@ -1429,7 +1458,22 @@ def _validate_markdown_doc(
         if m_ref:
             _check_link_target(m_ref.group(1), doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
 
-        for lm in MD_LINK_OR_IMG_RE.finditer(line_no_code):
+        # Extract Markdown images first and replace with placeholder so nested [![alt](img)](url) exposes outer link.
+        work_line = line_no_code
+        while True:
+            found_img = False
+
+            def _cap_img(match: re.Match[str]) -> str:
+                nonlocal found_img
+                found_img = True
+                _check_link_target(match.group(1), doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
+                return "img"
+
+            work_line = MD_IMG_RE.sub(_cap_img, work_line)
+            if not found_img:
+                break
+
+        for lm in MD_LINK_RE.finditer(work_line):
             _check_link_target(lm.group(2), doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
 
         for am in MD_AUTOLINK_RE.finditer(line_no_code):
@@ -1690,7 +1734,7 @@ def _validate_issue_form(text: str, form_path: Path, root: Path, label: str) -> 
                 body_line = stripped[1:].strip()
                 if not body_line:
                     continue
-                key_indent = indent + 2
+                key_indent = indent + (len(stripped) - len(body_line))
             elif in_options and indent > opt_indent:
                 _flush_option_map()
                 opt_raw = stripped[1:].strip()
