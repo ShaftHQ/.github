@@ -32,11 +32,13 @@ class GovernanceCheckTest(unittest.TestCase):
                 "SECURITY.md",
                 "SUPPORT.md",
                 "CODE_OF_CONDUCT.md",
+                ".github/dependabot.yml",
                 ".github/PULL_REQUEST_TEMPLATE.md",
                 ".github/ISSUE_TEMPLATE/config.yml",
                 ".github/ISSUE_TEMPLATE/legacy_redirect.yml",
                 ".github/rulesets/main-brand-assets.json",
                 ".github/workflows/brand-assets.yml",
+                ".github/workflows/live-link-probe.yml",
             ):
                 src = REPO_ROOT / rel
                 dst = root / rel
@@ -118,7 +120,9 @@ jobs:
         with self._temp_repo() as root:
             rs = root / ".github/rulesets/main-brand-assets.json"
             data = json.loads(rs.read_text(encoding="utf-8"))
-            data["rules"][0]["parameters"]["required_status_checks"][0]["context"] = "stale-check"
+            for r in data["rules"]:
+                if r.get("type") == "required_status_checks":
+                    r["parameters"]["required_status_checks"][0]["context"] = "stale-check"
             rs.write_text(json.dumps(data), encoding="utf-8")
             errs = mod.check_repo(root)
             self.assertTrue(any("not found in workflow jobs" in e for e in errs), errs)
@@ -343,6 +347,88 @@ jobs:
             self.assertTrue(any("ChaosEngine" in e for e in errs), errs)
             self.assertTrue(any("local home path" in e for e in errs), errs)
             self.assertTrue(any("malformed URL" in e for e in errs), errs)
+
+    def test_issue21_workflow_security_lint_and_dependabot_hardening(self) -> None:
+        # Injected unpinned-tag fixture fails deterministically
+        with self._temp_repo() as root:
+            wf = root / ".github/workflows/brand-assets.yml"
+            wf.write_text(
+                wf.read_text(encoding="utf-8").replace(
+                    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, node24",
+                    "actions/checkout@v4",
+                ),
+                encoding="utf-8",
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("unpinned action 'actions/checkout@v4'" in e for e in errs), errs)
+
+        # Inline, multiline block-scalar, and flow-step unsafe ${{ github.event.* }} interpolations rejected
+        wf_inject = """name: InjectTest
+on: [pull_request]
+permissions: { contents: read }
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "${{ github.event.pull_request.title }}"
+      - name: Multiline injection
+        run: |
+          echo "ok"
+          echo ${{ github.event.issue.body }}
+          echo ${{ github.head_ref }}
+          echo ${{ inputs.target }}
+      - { run: "echo ${{ github['event']['head_commit']['message'] }}" }
+"""
+        _, errs_inj = mod._parse_workflow(wf_inject, "inject.yml")
+        self.assertEqual(len([e for e in errs_inj if "unsafe shell interpolation" in e]), 5, errs_inj)
+
+        # Flow-style top-level permissions: { contents: read } passes; write rejected
+        wf_flow_perm_write = """name: PermWrite
+on: [push]
+permissions: { contents: write }
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo safe
+"""
+        _, errs_pw = mod._parse_workflow(wf_flow_perm_write, "pw.yml")
+        self.assertTrue(any("least-privilege" in e for e in errs_pw), errs_pw)
+
+        # Missing or misconfigured .github/dependabot.yml rejected
+        with self._temp_repo() as root:
+            dep = root / ".github/dependabot.yml"
+            dep.unlink()
+            self.assertTrue(any("dependabot.yml" in e for e in mod.check_repo(root)))
+
+            dep.write_text(
+                'version: 2\nupdates:\n  - package-ecosystem: "github-actions"\n    directory: "/"\n    schedule:\n      interval: "monthly"\n',
+                encoding="utf-8",
+            )
+            errs_dep = mod.check_repo(root)
+            self.assertTrue(any("schedule.interval 'weekly'" in e for e in errs_dep), errs_dep)
+
+    def test_issue22_ruleset_parity_merge_only_signatures_and_default_branch(self) -> None:
+        with self._temp_repo() as root:
+            rs = root / ".github/rulesets/main-brand-assets.json"
+            data = json.loads(rs.read_text(encoding="utf-8"))
+            data["conditions"]["ref_name"]["include"] = ["refs/heads/dev"]
+            data["rules"] = [
+                r for r in data["rules"] if r.get("type") not in ("required_signatures", "deletion")
+            ]
+            for r in data["rules"]:
+                if r.get("type") == "pull_request":
+                    r["parameters"]["allowed_merge_methods"] = ["squash"]
+                    r["parameters"]["required_review_thread_resolution"] = False
+            rs.write_text(json.dumps(data), encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("protect default branch" in e for e in errs), errs)
+            self.assertTrue(any("allowed_merge_methods" in e for e in errs), errs)
+            self.assertTrue(any("required_review_thread_resolution" in e for e in errs), errs)
+            self.assertTrue(any("required_signatures" in e for e in errs), errs)
+            self.assertTrue(any("deletion" in e for e in errs), errs)
 
 
 if __name__ == "__main__":

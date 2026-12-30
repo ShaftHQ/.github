@@ -1,0 +1,92 @@
+{
+  "schema": "automatest/org-product-catalog/v1",
+  "organization": "ShaftHQ",
+  "canonicalOrganization": "AutomatestHQ",
+  "parentBrand": {
+    "name": "Automatest",
+    "website": "https://www.automatest.org/",
+    "docs": "https://docs.automatest.org/",
+    "designSystem": "Caliber Design System v2.1"
+  },
+  "caliber": {
+    "version": "2.1",
+    "badgeColors": [
+      "#005596",
+      "#00335C"
+    ],
+    "badgeLabelColor": "#0F172A",
+    "dualThemeLockups": {
+      "light": "https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg",
+      "dark": "https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-dark.svg"
+    }
+  },
+  "redirects": {
+    "docsLegacyOrigin": "https://shafthq.github.io/",
+    "docsCanonicalOrigin": "https://docs.automatest.org/",
+    "expectedHttpStatus": 301
+  },
+  "products": [
+    {
+      "id": "shaft",
+      "name": "SHAFT Engine",
+      "visibility": "public",
+      "canonicalRepo": "AutomatestHQ/shaft",
+      "repositoryUrl": "https://github.com/AutomatestHQ/shaft",
+      "docsUrl": "https://docs.automatest.org/shaft/",
+      "javadocsUrl": "https://automatesthq.github.io/shaft/",
+      "websiteUrl": "https://www.automatest.org/"
+    },
+    {
+      "id": "chaos-engine",
+      "name": "Chaos Engine",
+      "visibility": "public",
+      "canonicalRepo": "AutomatestHQ/chaos-engine",
+      "repositoryUrl": "https://github.com/AutomatestHQ/chaos-engine",
+      "docsUrl": "https://docs.automatest.org/chaos/",
+      "websiteUrl": "https://www.automatest.org/"
+    },
+    {
+      "id": "chaos-terminal",
+      "name": "Chaos Terminal",
+      "visibility": "public",
+      "canonicalRepo": "AutomatestHQ/chaos-terminal",
+      "repositoryUrl": "https://github.com/AutomatestHQ/chaos-terminal",
+      "docsUrl": "https://docs.automatest.org/",
+      "websiteUrl": "https://www.automatest.org/"
+    },
+    {
+      "id": "chaos-control",
+      "name": "Chaos Control",
+      "visibility": "public",
+      "canonicalRepo": "AutomatestHQ/chaos-control",
+      "repositoryUrl": "https://github.com/AutomatestHQ/chaos-control",
+      "websiteUrl": "https://www.automatest.org/"
+    },
+    {
+      "id": "chaos-cut",
+      "name": "Chaos Cut",
+      "visibility": "public",
+      "canonicalRepo": "AutomatestHQ/chaos-cut",
+      "repositoryUrl": "https://github.com/AutomatestHQ/chaos-cut",
+      "websiteUrl": "https://www.automatest.org/"
+    },
+    {
+      "id": "chaos-vr",
+      "name": "Chaos VR",
+      "visibility": "public",
+      "canonicalRepo": "AutomatestHQ/chaos-vr",
+      "repositoryUrl": "https://github.com/AutomatestHQ/chaos-vr",
+      "docsUrl": "https://github.com/AutomatestHQ/chaos-vr/tree/main/docs/adr",
+      "websiteUrl": "https://www.automatest.org/"
+    },
+    {
+      "id": "chaos-hub",
+      "name": "Chaos Hub",
+      "visibility": "enterprise",
+      "canonicalRepo": null,
+      "repositoryUrl": null,
+      "inquiryEmail": "mailto:info@automatest.org",
+      "websiteUrl": "https://www.automatest.org/"
+    }
+  ]
+}
