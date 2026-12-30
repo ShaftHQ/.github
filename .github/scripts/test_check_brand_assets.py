@@ -13,6 +13,13 @@ from pathlib import Path
 import check_brand_assets as mod
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+_PICTURE_FIXTURE = (
+    "\n<picture>\n"
+    '  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-dark.svg">\n'
+    '  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg">\n'
+    '  <img alt="SHAFT Engine" src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg" width="449" height="100">\n'
+    "</picture>\n"
+)
 
 
 class BrandAssetsHardeningTests(unittest.TestCase):
@@ -393,7 +400,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         self._mutate(
             root2,
             "profile/README.md",
-            lambda s: s.replace('width="449" height="100"', 'width="449" height="200"'),
+            lambda s: (s + _PICTURE_FIXTURE).replace('width="449" height="100"', 'width="449" height="200"'),
         )
         errs2 = mod.check_repo(root2)
         self.assertTrue(any("ratio" in e for e in errs2), errs2)
@@ -403,7 +410,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         self._mutate(
             root3,
             "profile/README.md",
-            lambda s: s.replace('width="449" height="100"', 'width="0" height="100"'),
+            lambda s: (s + _PICTURE_FIXTURE).replace('width="449" height="100"', 'width="0" height="100"'),
         )
         errs3 = mod.check_repo(root3)
         self.assertTrue(any("positive integer" in e for e in errs3), errs3)
@@ -413,7 +420,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         self._mutate(
             root4,
             "profile/README.md",
-            lambda s: s.replace('width="449" height="100"', 'width="449px" height="100"'),
+            lambda s: (s + _PICTURE_FIXTURE).replace('width="449" height="100"', 'width="449px" height="100"'),
         )
         errs4 = mod.check_repo(root4)
         self.assertTrue(any("positive integer" in e for e in errs4), errs4)
@@ -548,7 +555,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         self._mutate(
             root6,
             "profile/README.md",
-            lambda s: s.replace(
+            lambda s: (s + _PICTURE_FIXTURE).replace(
                 'srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-dark.svg"',
                 'srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-dark.svg 1x, https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-dark.svg 2x"',
             ),
@@ -581,7 +588,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                 self._mutate(
                     root,
                     "profile/README.md",
-                    lambda s, h=huge: s.replace('width="449"', f'width="{h}"'),
+                    lambda s, h=huge: (s + _PICTURE_FIXTURE).replace('width="449"', f'width="{h}"'),
                 )
                 errs = mod.check_repo(root)
                 self.assertTrue(any("positive integer" in e for e in errs), errs)
@@ -682,7 +689,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                 self._mutate(
                     root,
                     "profile/README.md",
-                    lambda s, r=repl: s.replace('width="449" height="100">', r, 1),
+                    lambda s, r=repl: (s + _PICTURE_FIXTURE).replace('width="449" height="100">', r, 1),
                 )
                 errs = mod.check_repo(root)
                 self.assertTrue(any("ratio" in e for e in errs), errs)
@@ -814,7 +821,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                 self._mutate(
                     root,
                     "profile/README.md",
-                    lambda s, r=repl: s.replace('width="449" height="100">', r, 1),
+                    lambda s, r=repl: (s + _PICTURE_FIXTURE).replace('width="449" height="100">', r, 1),
                 )
                 errs = mod.check_repo(root)
                 self.assertTrue(any("ratio" in e for e in errs), errs)

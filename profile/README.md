@@ -1,16 +1,19 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg">
-  <img alt="SHAFT Engine" src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg" width="449" height="100">
-</picture>
+<a href="https://github.com/AutomatestHQ/shaft#gh-light-mode-only"><img src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-light.svg#gh-light-mode-only" alt="SHAFT Engine" width="323" height="72"></a><a href="https://github.com/AutomatestHQ/shaft#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/shaft-lockup-dark.svg#gh-dark-mode-only" alt="SHAFT Engine" width="323" height="72"></a>
+<br>
+<sub>by <a href="https://www.automatest.org/"><strong>Automatest</strong></a></sub>
 
-# ShaftHQ has moved to [AutomatestHQ](https://github.com/AutomatestHQ)
+<p><strong>ShaftHQ Has Moved to AutomatestHQ.</strong><br>Permanent zero-breakage redirect hub for SHAFT Engine, docs, and Maven Central coordinates.</p>
 
-[![Canonical Repo](https://img.shields.io/badge/AutomatestHQ%2Fshaft-005596?style=for-the-badge&logo=github&logoColor=white)](https://github.com/AutomatestHQ/shaft)
-[![Docs](https://img.shields.io/badge/docs.automatest.org%2Fshaft-00335C?style=for-the-badge&logo=readthedocs&logoColor=white)](https://docs.automatest.org/shaft/)
-[![JavaDocs](https://img.shields.io/badge/JavaDocs-005596?style=for-the-badge&logo=openjdk&logoColor=white)](https://automatesthq.github.io/shaft/)
+<p>
+  <a href="https://github.com/AutomatestHQ/shaft"><img src="https://img.shields.io/badge/canonical-AutomatestHQ%2Fshaft-005596?style=flat-square&labelColor=0F172A" alt="Canonical Repo: AutomatestHQ/shaft"></a>
+  <a href="https://docs.automatest.org/shaft/"><img src="https://img.shields.io/badge/docs-docs.automatest.org%2Fshaft-00335C?style=flat-square&labelColor=0F172A" alt="Docs: docs.automatest.org/shaft"></a>
+  <a href="https://automatesthq.github.io/shaft/"><img src="https://img.shields.io/badge/javadocs-API%20Reference-005596?style=flat-square&labelColor=0F172A" alt="JavaDocs: API Reference"></a>
+  <a href="https://docs.automatest.org/"><img src="https://img.shields.io/badge/redirects-HTTP%20301%20Active-00335C?style=flat-square&labelColor=0F172A" alt="Redirects: HTTP 301 Active"></a>
+</p>
+
+<a href="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-light.gif#gh-light-mode-only"><img src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-light.gif#gh-light-mode-only" alt="SHAFT HQ redirect hub demo" width="820" height="461"></a><a href="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-dark.gif#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-dark.gif#gh-dark-mode-only" alt="SHAFT HQ redirect hub demo" width="820" height="461"></a>
 
 </div>
 
@@ -33,13 +36,3 @@ All active open-source test automation, AI agent engineering, mobile/VR, and stu
 - **Git, Issue, PR & Raw Installer Redirects:** `ShaftHQ` remains permanently owned and parked by Automatest so legacy `git clone` and installer URLs redirect automatically to `AutomatestHQ`.
 - **Documentation Redirects:** Legacy `https://shafthq.github.io/*` routes automatically `301`-redirect to [`https://docs.automatest.org/*`](https://docs.automatest.org/).
 - **Maven Central Coordinates:** Existing `io.github.shafthq:shaft-engine` (`shaft-bom`, `shaft-cli`, `shaft-mcp`) dependencies and `com.shaft.*` Java imports continue building without code changes.
-
-<div align="center">
-  <a href="https://www.automatest.org/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-dark.svg">
-      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-light.svg">
-      <img alt="Automatest" src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-light.svg" width="160" height="40">
-    </picture>
-  </a>
-</div>
