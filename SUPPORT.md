@@ -15,6 +15,7 @@ Welcome to **[ShaftHQ](https://github.com/ShaftHQ)** — aligned with **[Automat
 | Need | Channel |
 | :--- | :--- |
 | SHAFT Engine bug reports & feature requests | Open an issue in **[AutomatestHQ/shaft](https://github.com/AutomatestHQ/shaft/issues)** with minimal reproduction steps and environment details. |
+| Documentation & legacy redirect site issues | Open an issue in **[ShaftHQ/shafthq.github.io](https://github.com/ShaftHQ/shafthq.github.io/issues)** for broken `shafthq.github.io` redirects or docs routing. |
 | General usage questions & community help | Use **[AutomatestHQ/shaft Discussions](https://github.com/AutomatestHQ/shaft/discussions)** (or the affected repository's Discussions/Issues). |
 | Training, consulting, or enterprise inquiries | Email **[info@automatest.org](mailto:info@automatest.org)**. |
 | Security vulnerabilities | **Do not open a public issue.** Follow [`SECURITY.md`](SECURITY.md) for private vulnerability reporting. |

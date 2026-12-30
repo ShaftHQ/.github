@@ -1,0 +1,42 @@
+name: Legacy Redirect or Parked Repo Maintenance
+description: Report a broken ShaftHQ legacy redirect, Maven coordinate redirect, or ShaftHQ/.github brand/governance issue.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Active open-source development for **SHAFT Engine** and sister projects has moved to **[AutomatestHQ](https://github.com/AutomatestHQ)**.
+        - For **SHAFT Engine** bug reports or feature requests, open an issue in **[AutomatestHQ/shaft](https://github.com/AutomatestHQ/shaft/issues)**.
+        - For **documentation or `shafthq.github.io` redirect** issues, open an issue in **[ShaftHQ/shafthq.github.io](https://github.com/ShaftHQ/shafthq.github.io/issues)**.
+        - For **security vulnerabilities**, **do not open a public issue** — report privately via **[AutomatestHQ/shaft Security Advisories](https://github.com/AutomatestHQ/shaft/security/advisories/new)** (see [SECURITY.md](https://github.com/ShaftHQ/.github/blob/main/SECURITY.md)).
+  - type: dropdown
+    id: category
+    attributes:
+      label: Maintenance category
+      description: Select the ShaftHQ redirect or community-health area affected.
+      options:
+        - Broken legacy Git or HTTP 301 redirect
+        - Maven Central coordinate compatibility (io.github.shafthq)
+        - Organization profile, Caliber v2.1 brand assets, or CI validator
+        - Community health defaults or governance rulesets
+    validations:
+      required: true
+  - type: input
+    id: affected_url
+    attributes:
+      label: Affected URL, path, or asset
+      description: Exact ShaftHQ URL, redirect path, or repository file exhibiting the problem.
+      placeholder: "https://shafthq.github.io/... or profile/assets/..."
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Observed vs. expected behavior
+      description: Describe what happened, what should happen instead, and minimal reproduction steps.
+      placeholder: |
+        1. Request or inspect `...`
+        2. Observe `...`
+        3. Expected `...`
+    validations:
+      required: true

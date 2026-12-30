@@ -1,0 +1,14 @@
+blank_issues_enabled: false
+contact_links:
+  - name: SHAFT Engine Bug Report & Feature Request
+    url: https://github.com/AutomatestHQ/shaft/issues
+    about: Active SHAFT Engine development lives in AutomatestHQ/shaft. Report engine bugs and feature requests there.
+  - name: Documentation & Redirect Site Issues
+    url: https://github.com/ShaftHQ/shafthq.github.io/issues
+    about: Report broken legacy shafthq.github.io 301 redirects or documentation routing issues.
+  - name: Unified Documentation Portal
+    url: https://docs.automatest.org/
+    about: Read SHAFT Engine, Chaos Engine, and Automatest guides before opening an issue.
+  - name: Report a Security Vulnerability Privately
+    url: https://github.com/AutomatestHQ/shaft/security/advisories/new
+    about: Never disclose security vulnerabilities in public issues. Follow our coordinated disclosure policy in SECURITY.md.
