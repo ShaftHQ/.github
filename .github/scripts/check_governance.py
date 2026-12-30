@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import re
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$")
 DEPRECATED_NODE_COMMENT_RE = re.compile(r"\bnode(?:\.js)?\s*(?:12|16|20)\b", re.IGNORECASE)
@@ -59,8 +62,50 @@ REQUIRED_COMMUNITY_HEALTH_FILES = (
     "CODE_OF_CONDUCT.md",
 )
 
+PULL_REQUEST_TEMPLATE_PATH = ".github/PULL_REQUEST_TEMPLATE.md"
+ISSUE_TEMPLATE_DIR = ".github/ISSUE_TEMPLATE"
+
+REQUIRED_ISSUE_CONFIG_URLS = (
+    "https://github.com/AutomatestHQ/shaft/issues",
+    "https://github.com/ShaftHQ/shafthq.github.io/issues",
+    "https://docs.automatest.org/",
+    "https://github.com/AutomatestHQ/shaft/security/advisories/new",
+)
+
+ALLOWED_ISSUE_FORM_TYPES = frozenset({
+    "markdown",
+    "textarea",
+    "input",
+    "dropdown",
+    "checkboxes",
+})
+
+FORBIDDEN_LEGACY_BRAND_NAMES = (
+    "AUTOMA-TEST",
+    "AutomaTest",
+    "ShaftEngine",
+    "ChaosEngine",
+    "ChaosTerminal",
+    "ChaosControl",
+    "ChaosCut",
+    "ChaosVR",
+    "ChaosHub",
+)
+
+CLOSING_VERB_NUMERIC_ISSUE_RE = re.compile(
+    r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*[*_`~(\s]*"
+    r"(?:(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\d+|https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:issues|pull)/\d+)\b",
+    re.IGNORECASE,
+)
+
+MD_LINK_OR_IMG_RE = re.compile(r"!?\[([^\]]*)\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
+MD_REF_DEF_RE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(\S+)")
+MD_AUTOLINK_RE = re.compile(r"<((?:https?|mailto|javascript|vbscript|data|file):[^>\s]+)>", re.IGNORECASE)
+RAW_URL_RE = re.compile(r"https?://[^\s)>'\"]+", re.IGNORECASE)
+DISALLOWED_LINK_SCHEME_RE = re.compile(r"^(?:http|javascript|vbscript|data|file):", re.IGNORECASE)
+
 FORBIDDEN_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("local home path", re.compile(r"(?:^|[\s'\"(])(?:/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+)(?:/|\b)")),
+    ("local home path", re.compile(r"(?:^|[\s'\"(`:=]|file://)(?:/home/[A-Za-z0-9_.-]+|/Users/[A-Za-z0-9_.-]+)(?:/|\b)")),
     ("Windows user path", re.compile(r"[A-Za-z]:\\Users\\[A-Za-z0-9_.-]+")),
     ("private holdout marker", re.compile(r"\b(?:ChaosGauge-private|gauge-holdouts|opaque_receipt\.json)\b")),
 )
@@ -68,10 +113,11 @@ FORBIDDEN_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 def _has_parent_symlink(path: Path, root: Path) -> bool:
     cur = path
+    root_res = root.resolve()
     while True:
         if cur.is_symlink():
             return True
-        if cur == root or cur.parent == cur:
+        if cur == root or cur.resolve() == root_res or cur.parent == cur:
             return False
         cur = cur.parent
 
@@ -120,12 +166,147 @@ def _split_yaml_comment(line: str) -> tuple[str, str]:
     return line.rstrip(), ""
 
 
+def _split_yaml_kv(stripped: str) -> tuple[str, str] | None:
+    """Split a YAML mapping line 'key: value', supporting unquoted, single-quoted, or double-quoted keys."""
+    s = stripped.strip()
+    if not s:
+        return None
+    if s[0] in ("'", '"'):
+        q = s[0]
+        i = 1
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if q == "'" and ch == "'":
+                if i + 1 < n and s[i + 1] == "'":
+                    i += 2
+                    continue
+                break
+            if q == '"':
+                if ch == "\\":
+                    i += 2
+                    continue
+                if ch == '"':
+                    break
+            i += 1
+        if i >= n or s[i] != q:
+            return None
+        rest = s[i + 1 :].lstrip()
+        if not rest.startswith(":"):
+            return None
+        if len(rest) > 1 and not rest[1].isspace():
+            return None
+        key = _unquote_yaml_scalar(s[: i + 1])
+        return key, rest[1:].strip()
+    m = re.match(r"^([A-Za-z0-9_.-]+)\s*:(?:\s+(.*)|\s*)$", s)
+    if not m:
+        return None
+    return m.group(1), (m.group(2) or "").strip()
+
+
 def _is_block_scalar_header(stripped: str) -> bool:
-    if ":" not in stripped:
+    kv = _split_yaml_kv(stripped)
+    if kv is None:
         return False
-    _, rhs = stripped.split(":", 1)
-    rhs = rhs.strip()
-    return bool(re.match(r"^[|>][+-]?\d*$", rhs))
+    _, rhs = kv
+    return bool(re.match(r"^[|>](?:[+-]?\d*|\d+[+-]?)$", rhs))
+
+
+def _split_flow_items(flow: str) -> tuple[list[str], bool]:
+    """Split top-level comma-separated items inside flow '[...]' or '{...}', returning (items, balanced)."""
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote: str | None = None
+    i = 0
+    n = len(flow)
+    while i < n:
+        ch = flow[i]
+        if quote is not None:
+            buf.append(ch)
+            if quote == "'" and ch == "'":
+                if i + 1 < n and flow[i + 1] == "'":
+                    buf.append(flow[i + 1])
+                    i += 2
+                    continue
+                quote = None
+            elif quote == '"':
+                if ch == "\\" and i + 1 < n:
+                    buf.append(flow[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch in "[{":
+            depth += 1
+            buf.append(ch)
+        elif ch in "]}":
+            depth -= 1
+            if depth < 0:
+                return [], False
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            items.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if quote is not None or depth != 0:
+        return [], False
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items, True
+
+
+def _validate_flow_step_obj(obj_str: str, comment: str, label: str, lineno: int, errors: list[str]) -> None:
+    s = obj_str.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        errors.append(f"{label}:{lineno}: unsupported flow-style step syntax '{s}'")
+        return
+    entries, balanced = _split_flow_items(s[1:-1])
+    if not balanced:
+        errors.append(f"{label}:{lineno}: unbalanced or multiline flow-style step mapping '{s}'")
+        return
+    uses_act: str | None = None
+    persist_false = False
+    for entry in entries:
+        kv = _split_yaml_kv(entry)
+        if kv is None:
+            continue
+        ek, ev = kv
+        if ek == "uses":
+            uses_act = _validate_action_ref(_unquote_yaml_scalar(ev), comment, label, lineno, errors)
+        elif ek == "with":
+            if ev.startswith("{") and ev.endswith("}"):
+                w_entries, w_bal = _split_flow_items(ev[1:-1])
+                if not w_bal:
+                    errors.append(f"{label}:{lineno}: unbalanced flow-style 'with:' mapping")
+                    continue
+                for we in w_entries:
+                    wkv = _split_yaml_kv(we)
+                    if wkv and wkv[0] == "persist-credentials" and _unquote_yaml_scalar(wkv[1]).lower() == "false":
+                        persist_false = True
+    if uses_act == "actions/checkout" and not persist_false:
+        errors.append(f"{label}:{lineno}: actions/checkout must set `persist-credentials: false`")
+
+
+def _validate_flow_steps_seq(rhs: str, comment: str, label: str, lineno: int, errors: list[str]) -> None:
+    s = rhs.strip()
+    if not (s.startswith("[") and s.endswith("]")):
+        errors.append(f"{label}:{lineno}: multiline or malformed flow-style `steps:` is not supported")
+        return
+    items, balanced = _split_flow_items(s[1:-1])
+    if not balanced:
+        errors.append(f"{label}:{lineno}: unbalanced flow-style `steps:` sequence")
+        return
+    for item in items:
+        _validate_flow_step_obj(item, comment, label, lineno, errors)
 
 
 def _validate_action_ref(action_ref: str, comment: str, label: str, lineno: int, errors: list[str]) -> str | None:
@@ -176,6 +357,8 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
     current_job_child_indent: int | None = None
     current_job_has_timeout = False
     current_job_has_steps = False
+    in_job_permissions = False
+    job_perm_indent = -1
 
     in_steps = False
     steps_key_indent = -1
@@ -203,6 +386,7 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
     def _finalize_job() -> None:
         nonlocal current_job_id, current_job_display_name, current_job_child_indent
         nonlocal current_job_has_timeout, current_job_has_steps, in_steps, steps_key_indent, step_item_indent
+        nonlocal in_job_permissions, job_perm_indent
         _finalize_step()
         if current_job_id is not None:
             job_contexts.add(current_job_display_name or current_job_id)
@@ -215,6 +399,8 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
         current_job_child_indent = None
         current_job_has_timeout = False
         current_job_has_steps = False
+        in_job_permissions = False
+        job_perm_indent = -1
         in_steps = False
         steps_key_indent = -1
         step_item_indent = None
@@ -242,19 +428,20 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
             in_top_permissions = False
 
         if in_top_permissions and indent > 0:
-            m_perm = re.match(r"^[A-Za-z0-9_-]+:\s*(read|none|write)\s*$", stripped)
-            if not m_perm:
+            pkv = _split_yaml_kv(stripped)
+            if pkv is None or _unquote_yaml_scalar(pkv[1]) not in {"read", "none", "write"}:
                 errors.append(f"{label}:{lineno}: invalid top-level permission scope '{stripped}'")
-            elif m_perm.group(1) == "write":
+            elif _unquote_yaml_scalar(pkv[1]) == "write":
                 errors.append(f"{label}:{lineno}: top-level permission must be least-privilege (no 'write': '{stripped}')")
             else:
                 permissions_valid = True
             continue
 
         if indent == 0:
-            if stripped.startswith("permissions:"):
+            top_kv = _split_yaml_kv(stripped)
+            if top_kv is not None and top_kv[0] == "permissions":
                 has_top_permissions = True
-                rhs = stripped.split(":", 1)[1].strip()
+                rhs = _unquote_yaml_scalar(top_kv[1])
                 if not rhs:
                     in_top_permissions = True
                 elif rhs == "read-all" or rhs == "{}":
@@ -264,7 +451,7 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
                 else:
                     errors.append(f"{label}:{lineno}: unsupported top-level permissions value '{rhs}'")
                 continue
-            if stripped == "jobs:":
+            if top_kv is not None and top_kv[0] == "jobs" and not top_kv[1]:
                 in_jobs = True
                 continue
             elif in_jobs:
@@ -277,10 +464,11 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
             continue
 
         if indent > 0 and (current_job_indent is None or indent == current_job_indent):
-            if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*:\s*$", stripped):
+            jkv = _split_yaml_kv(stripped)
+            if jkv is not None and not jkv[1] and re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", jkv[0]):
                 current_job_indent = indent
                 _finalize_job()
-                current_job_id = stripped[:-1]
+                current_job_id = jkv[0]
                 continue
 
         if current_job_id is None or current_job_indent is None:
@@ -289,39 +477,54 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
         if current_job_child_indent is None and indent > current_job_indent:
             current_job_child_indent = indent
 
+        if in_job_permissions and indent <= job_perm_indent:
+            in_job_permissions = False
+
+        if in_job_permissions and indent > job_perm_indent:
+            pkv = _split_yaml_kv(stripped)
+            if pkv is None or _unquote_yaml_scalar(pkv[1]) not in {"read", "none", "write"}:
+                errors.append(f"{label}:{lineno}: invalid job-level permission scope '{stripped}'")
+            elif _unquote_yaml_scalar(pkv[1]) == "write":
+                errors.append(f"{label}:{lineno}: job-level permission must be least-privilege (no 'write': '{stripped}')")
+            continue
+
         if in_steps and indent <= steps_key_indent:
             _finalize_step()
             in_steps = False
             step_item_indent = None
 
         if current_job_child_indent is not None and indent == current_job_child_indent and not in_steps:
-            if stripped.startswith("name:"):
-                job_name = stripped.split(":", 1)[1].strip().strip("'\"")
-                if job_name:
-                    current_job_display_name = job_name
-            elif stripped.startswith("timeout-minutes:"):
-                val_str = stripped.split(":", 1)[1].strip()
-                if val_str.isdigit() and int(val_str) > 0:
-                    current_job_has_timeout = True
-                else:
-                    errors.append(
-                        f"{label}:{lineno}: job '{current_job_id}' timeout-minutes must be a positive integer"
-                    )
-            elif stripped.startswith("steps:"):
-                current_job_has_steps = True
-                rhs = stripped.split(":", 1)[1].strip()
-                if rhs:
-                    for fm in FLOW_USES_RE.finditer(rhs):
-                        act = _validate_action_ref(fm.group(2), comment, label, lineno, errors)
-                        if act == "actions/checkout" and not re.search(
-                            r"persist-credentials\s*:\s*['\"]?false['\"]?", rhs, re.IGNORECASE
-                        ):
-                            errors.append(
-                                f"{label}:{lineno}: actions/checkout must set `persist-credentials: false`"
-                            )
-                else:
-                    in_steps = True
-                    steps_key_indent = indent
+            ckv = _split_yaml_kv(stripped)
+            if ckv is not None:
+                ck, cv = ckv
+                if ck == "name":
+                    job_name = _unquote_yaml_scalar(cv)
+                    if job_name:
+                        current_job_display_name = job_name
+                elif ck == "permissions":
+                    rhs_p = _unquote_yaml_scalar(cv)
+                    if not rhs_p:
+                        in_job_permissions = True
+                        job_perm_indent = indent
+                    elif rhs_p == "write-all":
+                        errors.append(f"{label}:{lineno}: job '{current_job_id}' forbidden `permissions: write-all`")
+                    elif rhs_p not in {"read-all", "{}"}:
+                        errors.append(f"{label}:{lineno}: job '{current_job_id}' unsupported permissions value '{rhs_p}'")
+                elif ck == "timeout-minutes":
+                    val_str = _unquote_yaml_scalar(cv)
+                    if val_str.isascii() and val_str.isdigit() and int(val_str) > 0:
+                        current_job_has_timeout = True
+                    else:
+                        errors.append(
+                            f"{label}:{lineno}: job '{current_job_id}' timeout-minutes must be a positive integer"
+                        )
+                elif ck == "steps":
+                    current_job_has_steps = True
+                    if cv:
+                        _validate_flow_steps_seq(cv, comment, label, lineno, errors)
+                    else:
+                        in_steps = True
+                        steps_key_indent = indent
             if _is_block_scalar_header(stripped):
                 block_scalar_parent_indent = indent
             continue
@@ -339,14 +542,7 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
                 if not item_body:
                     continue
                 if item_body.startswith("{"):
-                    for fm in FLOW_USES_RE.finditer(item_body):
-                        act = _validate_action_ref(fm.group(2), comment, label, lineno, errors)
-                        if act == "actions/checkout" and not re.search(
-                            r"persist-credentials\s*:\s*['\"]?false['\"]?", item_body, re.IGNORECASE
-                        ):
-                            errors.append(
-                                f"{label}:{lineno}: actions/checkout must set `persist-credentials: false`"
-                            )
+                    _validate_flow_step_obj(item_body, comment, label, lineno, errors)
                     continue
                 key_indent = indent + 2
                 line_body = item_body
@@ -361,31 +557,36 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
         if step_in_with and key_indent <= step_with_indent:
             step_in_with = False
 
+        skv = _split_yaml_kv(line_body)
+
         if step_in_with and key_indent > step_with_indent:
-            m_pc = re.match(r"^persist-credentials:\s*(.+)$", line_body)
-            if m_pc and m_pc.group(1).strip().strip("'\"").lower() == "false":
+            if skv is not None and skv[0] == "persist-credentials" and _unquote_yaml_scalar(skv[1]).lower() == "false":
                 step_persist_credentials_false = True
             if _is_block_scalar_header(line_body):
                 block_scalar_parent_indent = key_indent
             continue
 
-        m_uses = re.match(r"^uses:\s*(.+)$", line_body)
-        if m_uses:
-            action_ref = m_uses.group(1).strip().strip("'\"")
+        if skv is not None and skv[0] == "uses":
+            action_ref = _unquote_yaml_scalar(skv[1])
             act = _validate_action_ref(action_ref, comment, label, lineno, errors)
             if act is not None:
                 step_uses_action = act
                 step_uses_line = lineno
             continue
 
-        if re.match(r"^with:\s*$", line_body):
-            step_in_with = True
-            step_with_indent = key_indent
-            continue
-        m_with_inline = re.match(r"^with:\s*(\{.*\})\s*$", line_body)
-        if m_with_inline:
-            if re.search(r"persist-credentials\s*:\s*['\"]?false['\"]?", m_with_inline.group(1), re.IGNORECASE):
-                step_persist_credentials_false = True
+        if skv is not None and skv[0] == "with":
+            if not skv[1]:
+                step_in_with = True
+                step_with_indent = key_indent
+            elif skv[1].startswith("{") and skv[1].endswith("}"):
+                w_entries, w_bal = _split_flow_items(skv[1][1:-1])
+                if not w_bal:
+                    errors.append(f"{label}:{lineno}: unbalanced flow-style 'with:' mapping")
+                else:
+                    for we in w_entries:
+                        wkv = _split_yaml_kv(we)
+                        if wkv and wkv[0] == "persist-credentials" and _unquote_yaml_scalar(wkv[1]).lower() == "false":
+                            step_persist_credentials_false = True
             continue
 
         if _is_block_scalar_header(line_body):
@@ -530,29 +731,803 @@ def check_rulesets(root: Path, workflow_contexts: set[str], require_rulesets: bo
     return errors
 
 
+def _has_unbalanced_yaml_quotes(code: str) -> bool:
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and code[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+                if i + 1 < n and code[i + 1] not in " \t,:]}#":
+                    return True
+        elif in_double:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                if i + 1 < n and code[i + 1] not in " \t,:]}#":
+                    return True
+        else:
+            if ch == "'" and (i == 0 or code[i - 1].isspace() or code[i - 1] in ":[{,"):
+                in_single = True
+            elif ch == '"' and (i == 0 or code[i - 1].isspace() or code[i - 1] in ":[{,"):
+                in_double = True
+        i += 1
+    return in_single or in_double
+
+
+def _unquote_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        inner = s[1:-1]
+        if s[0] == "'":
+            return inner.replace("''", "'")
+        return inner.replace('\\"', '"').replace("\\\\", "\\")
+    return s
+
+
+def _validate_https_url(url: str, label: str, errors: list[str]) -> bool:
+    if not url or any(ch.isspace() for ch in url):
+        errors.append(f"{label}: invalid or whitespace-containing URL {url!r}")
+        return False
+    try:
+        sp = urlsplit(url)
+    except ValueError as exc:
+        errors.append(f"{label}: malformed URL {url!r} ({exc})")
+        return False
+    host = sp.hostname or ""
+    host_labels = host.split(".")
+    if (
+        sp.scheme.lower() != "https"
+        or not host
+        or len(host_labels) < 2
+        or any(not lbl for lbl in host_labels)
+    ):
+        errors.append(f"{label}: URL must use https:// with a valid host, got {url!r}")
+        return False
+    return True
+
+
+def _strip_html_comments(text: str) -> tuple[str, bool]:
+    out: list[str] = []
+    pos = 0
+    unclosed = False
+    while True:
+        start = text.find("<!--", pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        body_start = start + 4
+        if text[body_start:].startswith(">"):
+            pos = body_start + 1
+            continue
+        if text[body_start:].startswith("->"):
+            pos = body_start + 2
+            continue
+        end_std = text.find("-->", body_start)
+        end_bang = text.find("--!>", body_start)
+        if end_std == -1 and end_bang == -1:
+            unclosed = True
+            break
+        if end_std != -1 and (end_bang == -1 or end_std < end_bang):
+            pos = end_std + 3
+        else:
+            pos = end_bang + 4
+    return "".join(out), unclosed
+
+
+def _strip_inline_code_spans(line: str) -> str:
+    """CommonMark-accurate multi-backtick inline code span stripper."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] == "`":
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            ticks = j - i
+            close_idx = -1
+            k = j
+            while k < n:
+                if line[k] == "`":
+                    m = k
+                    while m < n and line[m] == "`":
+                        m += 1
+                    if m - k == ticks:
+                        close_idx = m
+                        break
+                    k = m
+                else:
+                    k += 1
+            if close_idx != -1:
+                i = close_idx
+                continue
+            out.append(line[i:j])
+            i = j
+        else:
+            out.append(line[i])
+            i += 1
+    return "".join(out)
+
+
+class _HtmlLinkExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.targets: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        for k, v in attrs:
+            kl = k.lower()
+            if (t == "a" and kl == "href") or (t == "img" and kl == "src"):
+                self.targets.append((v or "").strip())
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
+
+def _scan_legacy_brand_names(text: str, label: str, errors: list[str]) -> None:
+    prose = RAW_URL_RE.sub("", html.unescape(text))
+    for bad in FORBIDDEN_LEGACY_BRAND_NAMES:
+        if bad.casefold() == "automa-test":
+            if "automa-test" in prose.casefold():
+                errors.append(f"{label}: contains forbidden legacy string 'AUTOMA-TEST'")
+        elif bad in prose:
+            errors.append(f"{label}: contains legacy PascalCase product name {bad!r} (use Space-Separated Title Case)")
+
+
+def _check_link_target(
+    raw_target: str,
+    doc_path: Path,
+    root: Path,
+    label: str,
+    errors: list[str],
+    extracted_targets: set[str],
+) -> None:
+    raw_target = raw_target.strip()
+    if not raw_target:
+        errors.append(f"{label}: empty Markdown/HTML link target")
+        return
+    if raw_target.startswith("<"):
+        end_angle = raw_target.find(">")
+        if end_angle == -1:
+            errors.append(f"{label}: unclosed '<...>' Markdown link target {raw_target!r}")
+            return
+        target = raw_target[1:end_angle].strip()
+    else:
+        m_titled = re.match(r'^(\S+)\s+(?:"[^"]*"|\'[^\']*\')$', raw_target)
+        if m_titled:
+            target = m_titled.group(1)
+        elif any(ch.isspace() for ch in raw_target):
+            errors.append(f"{label}: whitespace in link target {raw_target!r}")
+            return
+        else:
+            target = raw_target
+
+    if not target:
+        errors.append(f"{label}: empty link target")
+        return
+    if DISALLOWED_LINK_SCHEME_RE.match(target):
+        errors.append(f"{label}: disallowed link scheme in {target!r}")
+        return
+    low_t = target.lower()
+    if low_t.startswith("https://"):
+        if _validate_https_url(target, label, errors):
+            extracted_targets.add(target)
+    elif low_t.startswith("mailto:"):
+        addr = target[7:].split("?", 1)[0]
+        parts = addr.split("@")
+        if (
+            len(parts) != 2
+            or not parts[0]
+            or not parts[1]
+            or "." not in parts[1]
+            or any(not p for p in parts[1].split("."))
+            or any(ch.isspace() for ch in addr)
+        ):
+            errors.append(f"{label}: invalid mailto link {target!r}")
+        else:
+            extracted_targets.add(target)
+    elif target.startswith("#"):
+        if len(target) == 1:
+            errors.append(f"{label}: empty fragment link '#'")
+        else:
+            extracted_targets.add(target)
+    else:
+        rel_part = target.split("#", 1)[0].split("?", 1)[0]
+        if not rel_part or "\\" in rel_part:
+            errors.append(f"{label}: invalid relative link {target!r}")
+            return
+        cand = doc_path.parent / rel_part
+        root_res = root.resolve()
+        if _has_parent_symlink(cand, root) or not cand.resolve().is_relative_to(root_res) or not cand.is_file():
+            errors.append(f"{label}: broken relative link {target!r}")
+        else:
+            extracted_targets.add(rel_part)
+
+
+def _validate_markdown_doc(
+    text: str,
+    doc_path: Path,
+    root: Path,
+    label: str,
+    *,
+    forbid_closing_verb_numbers: bool = False,
+) -> tuple[list[str], set[str]]:
+    errors: list[str] = []
+    extracted_targets: set[str] = set()
+    _scan_leaks(text, label, errors)
+    if forbid_closing_verb_numbers and CLOSING_VERB_NUMERIC_ISSUE_RE.search(text):
+        errors.append(f"{label}: must not place a closing verb adjacent to a numeric issue reference")
+
+    cleaned_text, unclosed_comment = _strip_html_comments(text)
+    if unclosed_comment:
+        errors.append(f"{label}: unclosed HTML comment")
+
+    fence_char = ""
+    fence_len = 0
+    prose_lines: list[str] = []
+
+    for lineno, line in enumerate(cleaned_text.splitlines(), start=1):
+        m_fence = re.match(r"^\s{0,3}(`{3,}|~{3,})(.*)$", line)
+        if m_fence:
+            marker = m_fence.group(1)
+            trailing = m_fence.group(2).strip()
+            if not fence_char:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+            if marker[0] == fence_char and len(marker) >= fence_len and not trailing:
+                fence_char = ""
+                fence_len = 0
+                continue
+        if fence_char:
+            continue
+
+        line_no_code = _strip_inline_code_spans(line)
+        prose_lines.append(line_no_code)
+
+        m_ref = MD_REF_DEF_RE.match(line_no_code)
+        if m_ref:
+            _check_link_target(m_ref.group(1), doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
+
+        for lm in MD_LINK_OR_IMG_RE.finditer(line_no_code):
+            _check_link_target(lm.group(2), doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
+
+        for am in MD_AUTOLINK_RE.finditer(line_no_code):
+            _check_link_target(am.group(1), doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
+
+        if "<" in line_no_code:
+            hp = _HtmlLinkExtractor()
+            hp.feed(line_no_code)
+            hp.close()
+            for ht in hp.targets:
+                _check_link_target(ht, doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
+
+    if fence_char:
+        errors.append(f"{label}: unclosed Markdown fenced code block")
+
+    _scan_legacy_brand_names("\n".join(prose_lines), label, errors)
+    return errors, extracted_targets
+
+
+def _validate_issue_config(text: str, label: str) -> list[str]:
+    errors: list[str] = []
+    _scan_leaks(text, label, errors)
+    if CLOSING_VERB_NUMERIC_ISSUE_RE.search(text):
+        errors.append(f"{label}: must not place a closing verb adjacent to a numeric issue reference")
+
+    blank_issues_val: str | None = None
+    seen_contact_links = False
+    in_contact_links = False
+    links: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    item_indent: int | None = None
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        lead = raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]
+        if "\t" in lead:
+            errors.append(f"{label}:{lineno}: tab indentation is invalid in YAML")
+            continue
+        code, _ = _split_yaml_comment(raw_line)
+        stripped = code.strip()
+        if not stripped:
+            continue
+        if _has_unbalanced_yaml_quotes(stripped):
+            errors.append(f"{label}:{lineno}: unbalanced quotes in YAML line")
+            continue
+        indent = len(code) - len(code.lstrip(" "))
+
+        if indent == 0:
+            in_contact_links = False
+            if current is not None:
+                links.append(current)
+                current = None
+            kv = _split_yaml_kv(stripped)
+            if kv is None:
+                errors.append(f"{label}:{lineno}: invalid top-level YAML syntax '{stripped}'")
+                continue
+            key, rhs = kv
+            if key == "blank_issues_enabled":
+                if blank_issues_val is not None:
+                    errors.append(f"{label}:{lineno}: duplicate key 'blank_issues_enabled'")
+                blank_issues_val = rhs
+            elif key == "contact_links":
+                if seen_contact_links:
+                    errors.append(f"{label}:{lineno}: duplicate key 'contact_links'")
+                seen_contact_links = True
+                if rhs:
+                    errors.append(f"{label}:{lineno}: 'contact_links' must be a YAML block sequence")
+                else:
+                    in_contact_links = True
+            else:
+                errors.append(f"{label}:{lineno}: unexpected top-level key '{key}' in config.yml")
+            continue
+
+        if not in_contact_links:
+            errors.append(f"{label}:{lineno}: unexpected indented content outside 'contact_links'")
+            continue
+
+        if stripped.startswith("- ") or stripped == "-":
+            if item_indent is None:
+                item_indent = indent
+            elif indent != item_indent:
+                errors.append(f"{label}:{lineno}: inconsistent sequence indentation in 'contact_links'")
+                continue
+            if current is not None:
+                links.append(current)
+            current = {}
+            body = stripped[1:].strip()
+            if not body:
+                continue
+        else:
+            if current is None or (item_indent is not None and indent <= item_indent):
+                errors.append(f"{label}:{lineno}: invalid indentation in 'contact_links' item")
+                continue
+            body = stripped
+
+        ikv = _split_yaml_kv(body)
+        if ikv is None:
+            errors.append(f"{label}:{lineno}: invalid mapping entry '{body}' in 'contact_links'")
+            continue
+        ik, iv = ikv[0], _unquote_yaml_scalar(ikv[1])
+        if ik not in {"name", "url", "about"}:
+            errors.append(f"{label}:{lineno}: unexpected contact_links key '{ik}'")
+            continue
+        if ik in current:
+            errors.append(f"{label}:{lineno}: duplicate contact_links key '{ik}'")
+            continue
+        current[ik] = iv
+
+    if current is not None:
+        links.append(current)
+
+    if blank_issues_val != "false":
+        errors.append(f"{label}: 'blank_issues_enabled' must be explicitly 'false', got {blank_issues_val!r}")
+    if not links:
+        errors.append(f"{label}: 'contact_links' must contain at least one redirect entry")
+        return errors
+
+    seen_urls: set[str] = set()
+    seen_names: set[str] = set()
+    for idx, entry in enumerate(links):
+        for req_k in ("name", "url", "about"):
+            if not entry.get(req_k, "").strip():
+                errors.append(f"{label}: contact_links[{idx}] missing non-empty '{req_k}'")
+        url = entry.get("url", "").strip()
+        name = entry.get("name", "").strip()
+        if url:
+            if _validate_https_url(url, f"{label}: contact_links[{idx}].url", errors):
+                if url in seen_urls:
+                    errors.append(f"{label}: duplicate contact_links URL {url!r}")
+                seen_urls.add(url)
+        if name:
+            if name in seen_names:
+                errors.append(f"{label}: duplicate contact_links name {name!r}")
+            seen_names.add(name)
+        for text_val in (name, entry.get("about", "")):
+            _scan_legacy_brand_names(text_val, f"{label}: contact_links[{idx}]", errors)
+
+    for req_url in REQUIRED_ISSUE_CONFIG_URLS:
+        if req_url not in seen_urls:
+            errors.append(f"{label}: missing required canonical redirect contact_link URL {req_url!r}")
+    return errors
+
+
+def _validate_issue_form(text: str, form_path: Path, root: Path, label: str) -> list[str]:
+    errors: list[str] = []
+    _scan_leaks(text, label, errors)
+    if CLOSING_VERB_NUMERIC_ISSUE_RE.search(text):
+        errors.append(f"{label}: must not place a closing verb adjacent to a numeric issue reference")
+
+    top_keys: dict[str, str] = {}
+    in_body = False
+    body_item_indent: int | None = None
+    items: list[dict[str, Any]] = []
+    cur_item: dict[str, Any] | None = None
+    in_attributes = False
+    attr_indent = -1
+    in_options = False
+    opt_indent = -1
+    in_validations = False
+    val_indent = -1
+    cur_option_map: dict[str, str] | None = None
+    cur_option_indent = -1
+
+    block_scalar_parent_indent: int | None = None
+    block_scalar_content_indent: int | None = None
+    block_scalar_target: tuple[dict[str, Any], str] | None = None
+    block_scalar_lines: list[str] = []
+
+    def _flush_block_scalar() -> None:
+        nonlocal block_scalar_parent_indent, block_scalar_content_indent, block_scalar_target, block_scalar_lines
+        if block_scalar_target is not None:
+            target_dict, target_key = block_scalar_target
+            target_dict[target_key] = "\n".join(block_scalar_lines).strip()
+        block_scalar_parent_indent = None
+        block_scalar_content_indent = None
+        block_scalar_target = None
+        block_scalar_lines = []
+
+    def _flush_option_map() -> None:
+        nonlocal cur_option_map, cur_option_indent
+        if cur_option_map is not None and cur_item is not None:
+            cur_item["options"].append(cur_option_map)
+        cur_option_map = None
+        cur_option_indent = -1
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        lead = raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]
+        if "\t" in lead:
+            errors.append(f"{label}:{lineno}: tab indentation is invalid in YAML")
+            continue
+
+        stripped_raw = raw_line.strip()
+        indent_raw = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if block_scalar_parent_indent is not None:
+            if not stripped_raw or indent_raw > block_scalar_parent_indent:
+                if block_scalar_target is not None:
+                    if not stripped_raw:
+                        block_scalar_lines.append("")
+                    else:
+                        if block_scalar_content_indent is None:
+                            block_scalar_content_indent = indent_raw
+                        dedent = min(indent_raw, block_scalar_content_indent)
+                        block_scalar_lines.append(raw_line[dedent:])
+                continue
+            _flush_block_scalar()
+
+        code, _ = _split_yaml_comment(raw_line)
+        stripped = code.strip()
+        if not stripped:
+            continue
+        if _has_unbalanced_yaml_quotes(stripped):
+            errors.append(f"{label}:{lineno}: unbalanced quotes in YAML line")
+            continue
+        indent = len(code) - len(code.lstrip(" "))
+
+        if indent == 0:
+            _flush_option_map()
+            in_body = False
+            in_attributes = False
+            in_options = False
+            in_validations = False
+            if cur_item is not None:
+                items.append(cur_item)
+                cur_item = None
+            kv = _split_yaml_kv(stripped)
+            if kv is None:
+                errors.append(f"{label}:{lineno}: invalid top-level YAML syntax '{stripped}'")
+                continue
+            k, rhs = kv
+            if k in top_keys:
+                errors.append(f"{label}:{lineno}: duplicate top-level key '{k}'")
+            top_keys[k] = _unquote_yaml_scalar(rhs)
+            if k == "body":
+                if rhs:
+                    errors.append(f"{label}:{lineno}: 'body' must be a YAML block sequence")
+                else:
+                    in_body = True
+            elif _is_block_scalar_header(stripped):
+                block_scalar_parent_indent = indent
+            continue
+
+        if not in_body:
+            if _is_block_scalar_header(stripped):
+                block_scalar_parent_indent = indent
+            continue
+
+        if stripped.startswith("- ") or stripped == "-":
+            if body_item_indent is None or indent == body_item_indent:
+                _flush_option_map()
+                body_item_indent = indent
+                in_attributes = False
+                in_options = False
+                in_validations = False
+                if cur_item is not None:
+                    items.append(cur_item)
+                cur_item = {"attributes": {}, "options": [], "validations": {}, "_seen_keys": set()}
+                body_line = stripped[1:].strip()
+                if not body_line:
+                    continue
+                key_indent = indent + 2
+            elif in_options and indent > opt_indent:
+                _flush_option_map()
+                opt_raw = stripped[1:].strip()
+                okv = _split_yaml_kv(opt_raw)
+                if okv is not None:
+                    cur_option_map = {okv[0]: _unquote_yaml_scalar(okv[1])}
+                    cur_option_indent = indent
+                else:
+                    opt_val = _unquote_yaml_scalar(opt_raw)
+                    if cur_item is not None and opt_val:
+                        cur_item["options"].append(opt_val)
+                continue
+            else:
+                errors.append(f"{label}:{lineno}: unexpected nested list item '{stripped}'")
+                continue
+        else:
+            key_indent = indent
+            body_line = stripped
+
+        if cur_item is None:
+            errors.append(f"{label}:{lineno}: unexpected YAML content before body item")
+            continue
+
+        if in_options and key_indent <= opt_indent:
+            _flush_option_map()
+            in_options = False
+        if in_attributes and key_indent <= attr_indent:
+            in_attributes = False
+        if in_validations and key_indent <= val_indent:
+            in_validations = False
+
+        if cur_option_map is not None and key_indent > cur_option_indent:
+            okv = _split_yaml_kv(body_line)
+            if okv is None:
+                errors.append(f"{label}:{lineno}: invalid option mapping line '{body_line}'")
+                continue
+            if okv[0] in cur_option_map:
+                errors.append(f"{label}:{lineno}: duplicate option key '{okv[0]}'")
+            cur_option_map[okv[0]] = _unquote_yaml_scalar(okv[1])
+            continue
+
+        kv = _split_yaml_kv(body_line)
+        if kv is None:
+            errors.append(f"{label}:{lineno}: invalid YAML mapping line '{body_line}'")
+            continue
+        k, rhs = kv
+
+        if in_validations:
+            if k in cur_item["validations"]:
+                errors.append(f"{label}:{lineno}: duplicate validations key '{k}'")
+            cur_item["validations"][k] = _unquote_yaml_scalar(rhs)
+            continue
+
+        if in_attributes:
+            if k == "options":
+                if "options" in cur_item["attributes"]:
+                    errors.append(f"{label}:{lineno}: duplicate attributes key 'options'")
+                cur_item["attributes"]["options"] = "sequence"
+                if not rhs:
+                    in_options = True
+                    opt_indent = key_indent
+                else:
+                    errors.append(f"{label}:{lineno}: 'options' must be a YAML block sequence")
+            elif _is_block_scalar_header(body_line):
+                if k in cur_item["attributes"]:
+                    errors.append(f"{label}:{lineno}: duplicate attributes key '{k}'")
+                block_scalar_parent_indent = key_indent
+                block_scalar_content_indent = None
+                block_scalar_target = (cur_item["attributes"], k)
+                block_scalar_lines = []
+            else:
+                if k in cur_item["attributes"]:
+                    errors.append(f"{label}:{lineno}: duplicate attributes key '{k}'")
+                cur_item["attributes"][k] = _unquote_yaml_scalar(rhs)
+            continue
+
+        if k in cur_item["_seen_keys"]:
+            errors.append(f"{label}:{lineno}: duplicate body item key '{k}'")
+        cur_item["_seen_keys"].add(k)
+
+        if k == "attributes" and not rhs:
+            in_attributes = True
+            attr_indent = key_indent
+            continue
+        if k == "validations" and not rhs:
+            in_validations = True
+            val_indent = key_indent
+            continue
+        if _is_block_scalar_header(body_line):
+            block_scalar_parent_indent = key_indent
+            continue
+        cur_item[k] = _unquote_yaml_scalar(rhs)
+
+    _flush_block_scalar()
+    _flush_option_map()
+    if cur_item is not None:
+        items.append(cur_item)
+
+    if not top_keys.get("name", "").strip():
+        errors.append(f"{label}: missing non-empty top-level 'name'")
+    else:
+        _scan_legacy_brand_names(top_keys["name"], f"{label}:name", errors)
+    if not top_keys.get("description", "").strip():
+        errors.append(f"{label}: missing non-empty top-level 'description'")
+    else:
+        _scan_legacy_brand_names(top_keys["description"], f"{label}:description", errors)
+    if not items:
+        errors.append(f"{label}: 'body' must contain at least one form field")
+        return errors
+
+    markdown_links: set[str] = set()
+    for idx, item in enumerate(items):
+        ftype = str(item.get("type", "")).strip()
+        if ftype not in ALLOWED_ISSUE_FORM_TYPES:
+            errors.append(f"{label}: body[{idx}].type invalid ({ftype!r})")
+            continue
+        attrs = item.get("attributes")
+        if not isinstance(attrs, dict) or not attrs:
+            errors.append(f"{label}: body[{idx}] missing 'attributes'")
+            continue
+        if ftype == "markdown":
+            val = str(attrs.get("value", "")).strip()
+            if not val:
+                errors.append(f"{label}: body[{idx}] markdown field missing non-empty attributes.value")
+            else:
+                md_errs, md_targets = _validate_markdown_doc(
+                    val,
+                    form_path,
+                    root,
+                    f"{label}:body[{idx}].attributes.value",
+                    forbid_closing_verb_numbers=True,
+                )
+                errors.extend(md_errs)
+                markdown_links |= md_targets
+        else:
+            if not str(item.get("id", "")).strip():
+                errors.append(f"{label}: body[{idx}] ({ftype}) missing non-empty 'id'")
+            if not str(attrs.get("label", "")).strip():
+                errors.append(f"{label}: body[{idx}] ({ftype}) missing non-empty attributes.label")
+            for attr_k in ("label", "description", "placeholder"):
+                if attr_k in attrs and isinstance(attrs[attr_k], str):
+                    _scan_legacy_brand_names(attrs[attr_k], f"{label}:body[{idx}].attributes.{attr_k}", errors)
+            opts = item.get("options", [])
+            if ftype == "dropdown":
+                if not opts or not all(isinstance(o, str) and o.strip() for o in opts):
+                    errors.append(f"{label}: body[{idx}] (dropdown) missing non-empty string attributes.options")
+                else:
+                    for opt in opts:
+                        _scan_legacy_brand_names(opt, f"{label}:body[{idx}].attributes.options", errors)
+            elif ftype == "checkboxes":
+                if not opts or not all(isinstance(o, dict) and str(o.get("label", "")).strip() for o in opts):
+                    errors.append(f"{label}: body[{idx}] (checkboxes) options must be mappings with non-empty 'label'")
+                else:
+                    for opt in opts:
+                        _scan_legacy_brand_names(str(opt["label"]), f"{label}:body[{idx}].attributes.options", errors)
+
+    if form_path.name == "legacy_redirect.yml":
+        for req_url in (
+            "https://github.com/AutomatestHQ/shaft/issues",
+            "https://github.com/ShaftHQ/shafthq.github.io/issues",
+        ):
+            if req_url not in markdown_links:
+                errors.append(f"{label}: markdown banner must link canonical redirect target {req_url!r}")
+    return errors
+
+
+def check_issue_templates(root: Path) -> list[str]:
+    tpl_dir = root / ISSUE_TEMPLATE_DIR
+    if _has_parent_symlink(tpl_dir, root) or not tpl_dir.is_dir():
+        return [f"{ISSUE_TEMPLATE_DIR}: missing or symlink directory"]
+
+    errors: list[str] = []
+    files = sorted(tpl_dir.iterdir())
+    if not files:
+        return [f"{ISSUE_TEMPLATE_DIR}: no issue template files found"]
+
+    seen_config = False
+    form_count = 0
+    for entry in files:
+        label = f"{ISSUE_TEMPLATE_DIR}/{entry.name}"
+        if entry.is_symlink():
+            errors.append(f"{label}: symlink is not allowed")
+            continue
+        if not entry.is_file() or entry.suffix.lower() not in {".yml", ".yaml"}:
+            errors.append(f"{label}: unexpected non-YAML entry in {ISSUE_TEMPLATE_DIR}")
+            continue
+        text, err = _read_contained_text(entry, root, label)
+        if err or text is None:
+            errors.append(err or f"{label}: unreadable")
+            continue
+        if entry.name == "config.yml":
+            seen_config = True
+            errors.extend(_validate_issue_config(text, label))
+        else:
+            form_count += 1
+            errors.extend(_validate_issue_form(text, entry, root, label))
+
+    if not seen_config:
+        errors.append(f"{ISSUE_TEMPLATE_DIR}/config.yml: missing required issue chooser config")
+    if form_count == 0:
+        errors.append(f"{ISSUE_TEMPLATE_DIR}: missing structured redirect/maintenance YAML issue form template")
+    return errors
+
+
 def check_community_health(root: Path, required_files: tuple[str, ...] = REQUIRED_COMMUNITY_HEALTH_FILES) -> list[str]:
     errors: list[str] = []
     for rel in required_files:
-        text, err = _read_contained_text(root / rel, root, rel)
+        doc_path = root / rel
+        text, err = _read_contained_text(doc_path, root, rel)
         if err or text is None:
             errors.append(err or f"{rel}: unreadable")
             continue
         if len(text.strip()) < 40:
             errors.append(f"{rel}: content too short to be a valid community health default")
             continue
-        _scan_leaks(text, rel, errors)
+        md_errs, link_targets = _validate_markdown_doc(text, doc_path, root, rel)
+        errors.extend(md_errs)
 
         if rel == "SECURITY.md":
             low = text.lower()
             if "do not open a public" not in low or "advisories" not in low:
                 errors.append("SECURITY.md: must instruct reporters to use private advisories, not public issues")
+            for target in (
+                "https://github.com/AutomatestHQ/shaft/security/advisories/new",
+                "https://github.com/AutomatestHQ/.github/blob/main/SECURITY.md",
+            ):
+                if target not in link_targets:
+                    errors.append(f"SECURITY.md: missing exact canonical redirect link {target!r}")
         elif rel == "CODE_OF_CONDUCT.md":
             low = text.lower()
             if "our pledge" not in low or "enforcement" not in low:
                 errors.append("CODE_OF_CONDUCT.md: must include Our Pledge and Enforcement sections")
+            for target in (
+                "https://github.com/ShaftHQ",
+                "https://github.com/AutomatestHQ",
+                "https://www.contributor-covenant.org/version/2/1/code_of_conduct.html",
+            ):
+                if target not in link_targets:
+                    errors.append(f"CODE_OF_CONDUCT.md: missing exact canonical reference link {target!r}")
         elif rel == "SUPPORT.md":
-            if "docs.automatest.org" not in text or "SECURITY.md" not in text:
-                errors.append("SUPPORT.md: must reference docs.automatest.org and SECURITY.md")
+            for target in (
+                "https://docs.automatest.org/",
+                "https://github.com/AutomatestHQ/shaft/issues",
+                "https://github.com/ShaftHQ/shafthq.github.io/issues",
+                "https://github.com/AutomatestHQ/.github/blob/main/SUPPORT.md",
+                "SECURITY.md",
+            ):
+                if target not in link_targets:
+                    errors.append(f"SUPPORT.md: missing exact canonical redirect link {target!r}")
+
+    pr_tpl_path = root / PULL_REQUEST_TEMPLATE_PATH
+    pr_text, pr_err = _read_contained_text(pr_tpl_path, root, PULL_REQUEST_TEMPLATE_PATH)
+    if pr_err or pr_text is None:
+        errors.append(pr_err or f"{PULL_REQUEST_TEMPLATE_PATH}: missing required PR template")
+    else:
+        pr_errs, _ = _validate_markdown_doc(
+            pr_text,
+            pr_tpl_path,
+            root,
+            PULL_REQUEST_TEMPLATE_PATH,
+            forbid_closing_verb_numbers=True,
+        )
+        errors.extend(pr_errs)
+        for req_marker in ("Caliber v2.1", "#0F172A", "#C4162A", "#526378", "closingIssuesReferences"):
+            if req_marker not in pr_text:
+                errors.append(f"{PULL_REQUEST_TEMPLATE_PATH}: missing required hygiene checklist marker {req_marker!r}")
+
     return errors
 
 
@@ -561,7 +1536,8 @@ def check_repo(root: Path) -> list[str]:
     workflow_contexts, wf_errs = check_workflows(root)
     rs_errs = check_rulesets(root, workflow_contexts, require_rulesets=True)
     ch_errs = check_community_health(root)
-    return wf_errs + rs_errs + ch_errs
+    tpl_errs = check_issue_templates(root)
+    return wf_errs + rs_errs + ch_errs + tpl_errs
 
 
 def main() -> int:
@@ -574,7 +1550,9 @@ def main() -> int:
         for err in errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
-    print("GOVERNANCE_PASS: rulesets, pinned Node 24 actions, and ShaftHQ community health defaults verified.")
+    print(
+        "GOVERNANCE_PASS: rulesets, pinned Node 24 actions, community health defaults, and redirect issue/PR templates verified."
+    )
     return 0
 
 

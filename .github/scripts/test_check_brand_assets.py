@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from collections.abc import Iterator
@@ -12,6 +14,7 @@ from pathlib import Path
 
 import check_brand_assets as mod
 
+SCRIPT_PATH = Path(__file__).resolve().parent / "check_brand_assets.py"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _PICTURE_FIXTURE = (
     "\n<picture>\n"
@@ -1132,6 +1135,262 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         self.assertIn("boom", result.failures[0][1])
         self.assertEqual(len(captured), 1)
         self.assertFalse(captured[0].parent.exists())
+
+    # --- Issue #19: 33-hex blocklist (#E11D48), strict SHAFT partition, Zero-CLS #gh-*-mode-only & CLI E2E ---
+    def test_issue19_33_hex_blocklist_and_e11d48_and_shaft_partition_enforced(self) -> None:
+        self.assertEqual(len(mod.BANNED_LEGACY_HEXES), 33)
+        self.assertIn("#E11D48", mod.BANNED_LEGACY_HEXES)
+
+        for svg_rel in (
+            "profile/assets/shaft-lockup-light.svg",
+            "profile/assets/shaft-lockup-dark.svg",
+            "profile/assets/automatest-lockup-light.svg",
+        ):
+            with self.subTest(svg=svg_rel), self._temp_repo() as root:
+                self._mutate(root, svg_rel, lambda s: s.replace('fill="#005596"', 'fill="#E11D48"', 1))
+                errs = mod.check_repo(root)
+                self.assertTrue(any("#E11D48" in e and "banned legacy hex" in e for e in errs), errs)
+
+        with self._temp_repo() as root:
+            self._mutate(root, "profile/assets/fonts/caliber-duo.css", lambda s: s + "\n:root { --bad: #E11D48; }\n")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("#E11D48" in e for e in errs), errs)
+
+        for svg_rel in ("profile/assets/shaft-lockup-light.svg", "profile/assets/shaft-lockup-dark.svg"):
+            for bad_hex in ("#C4162A", "#526378"):
+                with self.subTest(svg=svg_rel, bad_hex=bad_hex), self._temp_repo() as root:
+                    self._mutate(root, svg_rel, lambda s, hx=bad_hex: s.replace('fill="#005596"', f'fill="{hx}"', 1))
+                    errs = mod.check_repo(root)
+                    self.assertTrue(any("shaft SVG must not contain" in e and bad_hex in e for e in errs), errs)
+
+        with self._temp_repo() as root:
+            self._mutate(
+                root,
+                "profile/assets/shaft-lockup-light.svg",
+                lambda s: s.replace('data-geometry="caliber-v1"', 'data-geometry="legacy"'),
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any('data-geometry="caliber-v1"' in e for e in errs), errs)
+
+    def test_issue19_all_8_caliber_duo_font_sha256_digests_verified(self) -> None:
+        all_8_fonts = list(mod.CALIBER_FONTS_EXPECTED) + list(mod.CALIBER_TTFS_EXPECTED)
+        self.assertEqual(len(all_8_fonts), 8)
+        for fname in all_8_fonts:
+            with self.subTest(font=fname), self._temp_repo() as root:
+                fp = root / "profile/assets/fonts" / fname
+                raw = bytearray(fp.read_bytes())
+                raw[-1] ^= 0xFF
+                fp.write_bytes(bytes(raw))
+                errs = mod.check_repo(root)
+                self.assertTrue(any(fname in e and "sha256" in e for e in errs), errs)
+
+    def test_issue19_gh_mode_only_zero_cls_dual_theme_gate(self) -> None:
+        # Missing width/height on #gh-light-mode-only lockup
+        with self._temp_repo() as root:
+            self._mutate(root, "profile/README.md", lambda s: s.replace(' width="323" height="72"', "", 1))
+            errs = mod.check_repo(root)
+            self.assertTrue(any("Zero-CLS <img>" in e and "width/height" in e for e in errs), errs)
+
+        # Aspect ratio distortion on #gh-light-mode-only lockup
+        with self._temp_repo() as root:
+            self._mutate(root, "profile/README.md", lambda s: s.replace('width="323" height="72"', 'width="323" height="200"', 1))
+            errs = mod.check_repo(root)
+            self.assertTrue(any("Zero-CLS <img>" in e and "ratio" in e for e in errs), errs)
+
+        # Theme-switch CLS: light and dark dimensions differ (even with valid aspect ratio)
+        with self._temp_repo() as root:
+            self._mutate(root, "profile/README.md", lambda s: s.replace('width="323" height="72"', 'width="449" height="100"', 1))
+            errs = mod.check_repo(root)
+            self.assertTrue(any("light/dark dimension mismatch" in e for e in errs), errs)
+
+        # Cross-wired fragment: light asset tagged #gh-dark-mode-only
+        with self._temp_repo() as root:
+            self._mutate(
+                root,
+                "profile/README.md",
+                lambda s: s.replace("shaft-lockup-light.svg#gh-light-mode-only", "shaft-lockup-light.svg#gh-dark-mode-only"),
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("must use fragment #gh-light-mode-only" in e for e in errs), errs)
+
+        # Mismatched enclosing <a href> fragment vs <img> fragment
+        with self._temp_repo() as root:
+            self._mutate(
+                root,
+                "profile/README.md",
+                lambda s: s.replace("https://github.com/AutomatestHQ/shaft#gh-light-mode-only", "https://github.com/AutomatestHQ/shaft#gh-dark-mode-only"),
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("enclosing <a>" in e and "#gh-light-mode-only" in e for e in errs), errs)
+
+        # Missing dark variant of dual-theme hero GIF pair
+        with self._temp_repo() as root:
+            self._mutate(
+                root,
+                "profile/README.md",
+                lambda s: s.replace(
+                    '<a href="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-dark.gif#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-dark.gif#gh-dark-mode-only" alt="SHAFT HQ redirect hub demo" width="820" height="461"></a>',
+                    "",
+                ),
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("hero.gif" in e and "missing dark variant" in e for e in errs), errs)
+
+        # Missing SHAFT dual-theme lockup pair completely
+        with self._temp_repo() as root:
+            self._mutate(
+                root,
+                "profile/README.md",
+                lambda s: "\n".join(line for line in s.splitlines() if "shaft-lockup-" not in line) + "\n",
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("missing dual-theme SHAFT Engine lockup pair" in e for e in errs), errs)
+
+        # Missing alt attribute on Zero-CLS <img>
+        with self._temp_repo() as root:
+            self._mutate(root, "profile/README.md", lambda s: s.replace('alt="SHAFT Engine"', 'alt=""', 1))
+            errs = mod.check_repo(root)
+            self.assertTrue(any("non-empty alt" in e for e in errs), errs)
+
+    def test_issue19_cli_e2e_deterministic_exit_codes(self) -> None:
+        ok_res = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--root", str(REPO_ROOT)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+        self.assertIn("BRAND_ASSETS_PASS", ok_res.stdout)
+
+        negative_cases = [
+            (
+                "injected_e11d48",
+                "profile/assets/shaft-lockup-light.svg",
+                lambda s: s.replace('fill="#005596"', 'fill="#E11D48"', 1),
+                "#E11D48",
+            ),
+            (
+                "injected_c4162a_in_shaft_svg",
+                "profile/assets/shaft-lockup-dark.svg",
+                lambda s: s.replace('fill="#005596"', 'fill="#C4162A"', 1),
+                "#C4162A",
+            ),
+            (
+                "missing_zero_cls_width_height",
+                "profile/README.md",
+                lambda s: s.replace(' width="323" height="72"', "", 1),
+                "width/height",
+            ),
+        ]
+        for case_name, rel_path, mutator, expected_needle in negative_cases:
+            with self.subTest(case=case_name), self._temp_repo() as root:
+                self._mutate(root, rel_path, mutator)
+                fail_res = subprocess.run(
+                    [sys.executable, str(SCRIPT_PATH), "--root", str(root)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(fail_res.returncode, 1, fail_res.stdout)
+                self.assertIn("BRAND_ASSETS_FAIL", fail_res.stderr)
+                self.assertIn(expected_needle, fail_res.stderr)
+
+    def test_adv_review_font_plus_manifest_tampering_and_zero_cls_bypasses(self) -> None:
+        import hashlib
+
+        # P1-1: simultaneous font + manifest tampering still caught by code-level SHA-256 pin
+        with self._temp_repo() as root:
+            fp = root / "profile/assets/fonts/CaliberDisplay-Bold.woff2"
+            raw = bytearray(fp.read_bytes())
+            raw[-1] ^= 0xFF
+            tampered = bytes(raw)
+            fp.write_bytes(tampered)
+            mp = root / "profile/assets/fonts/caliber-duo-font-manifest.json"
+            mdata = json.loads(mp.read_text(encoding="utf-8"))
+            mdata["fonts"][0]["woff2"]["sha256"] = hashlib.sha256(tampered).hexdigest()
+            mp.write_text(json.dumps(mdata), encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("canonical pin" in e for e in errs), errs)
+
+        # P2-9: malformed IPv6 URL returns clean error instead of ValueError crash
+        with self._temp_repo() as root:
+            self._mutate(
+                root,
+                "profile/README.md",
+                lambda s: s + '\n<img src="https://[bad#gh-light-mode-only" alt="x" width="10" height="10">\n',
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("malformed <img> src" in e for e in errs), errs)
+
+        # P2-11: standalone srcset aspect ratio bypass, unsafe href scheme, cross-wired <a> target, Markdown ![]()
+        with self._temp_repo() as root:
+            self._mutate(
+                root,
+                "profile/README.md",
+                lambda s: s.replace(
+                    'alt="SHAFT Engine" width="323" height="72"',
+                    'alt="SHAFT Engine" srcset="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/automatest-lockup-light.svg 2x" width="323" height="72"',
+                    1,
+                ),
+            )
+            self.assertTrue(any("ratio" in e for e in mod.check_repo(root)))
+
+        with self._temp_repo() as root:
+            self._mutate(
+                root,
+                "profile/README.md",
+                lambda s: s.replace(
+                    'href="https://github.com/AutomatestHQ/shaft#gh-light-mode-only"',
+                    'href="javascript:alert(1)#gh-light-mode-only"',
+                    1,
+                ),
+            )
+            self.assertTrue(any("unsafe href scheme" in e for e in mod.check_repo(root)))
+
+        with self._temp_repo() as root:
+            self._mutate(
+                root,
+                "profile/README.md",
+                lambda s: s.replace(
+                    'href="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-light.gif#gh-light-mode-only"',
+                    'href="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-dark.gif#gh-light-mode-only"',
+                    1,
+                ),
+            )
+            self.assertTrue(any("mismatches <img>" in e for e in mod.check_repo(root)))
+
+        with self._temp_repo() as root:
+            self._mutate(
+                root,
+                "profile/README.md",
+                lambda s: s + "\n![bad](https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-light.gif)\n",
+            )
+            self.assertTrue(any("Markdown image syntax" in e for e in mod.check_repo(root)))
+
+        # P2-12 & P2-14: <picture> missing alt, cross-wired media=, conflicting #gh-*-mode-only, unclosed <a>
+        with self._temp_repo() as root:
+            bad_pic = _PICTURE_FIXTURE.replace('prefers-color-scheme: dark', 'prefers-color-scheme: light')
+            self._mutate(root, "profile/README.md", lambda s: s + bad_pic)
+            self.assertTrue(any("prefers-color-scheme: dark" in e for e in mod.check_repo(root)))
+
+        with self._temp_repo() as root:
+            self._mutate(root, "profile/README.md", lambda s: s + '\n<a href="https://example.com">unclosed\n')
+            self.assertTrue(any("unclosed <a>" in e for e in mod.check_repo(root)))
+
+        # P2-13: nested GIF in subdirectory gets Zero-CLS ratio enforcement
+        with self._temp_repo() as root:
+            sub_dir = root / "profile/assets/sub"
+            sub_dir.mkdir(parents=True)
+            shutil.copy2(REPO_ROOT / "profile/assets/hero-light.gif", sub_dir / "nested-light.gif")
+            shutil.copy2(REPO_ROOT / "profile/assets/hero-dark.gif", sub_dir / "nested-dark.gif")
+            self._mutate(
+                root,
+                "profile/README.md",
+                lambda s: s
+                + '\n<img src="profile/assets/sub/nested-light.gif#gh-light-mode-only" alt="ok" width="100" height="100">'
+                + '<img src="profile/assets/sub/nested-dark.gif#gh-dark-mode-only" alt="ok" width="100" height="100">\n',
+            )
+            self.assertTrue(any("sub/nested-light.gif" in e and "ratio" in e for e in mod.check_repo(root)))
 
 
 if __name__ == "__main__":

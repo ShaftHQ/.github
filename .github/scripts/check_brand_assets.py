@@ -90,6 +90,16 @@ CALIBER_TTFS_EXPECTED: tuple[str, ...] = (
     "CaliberText-Medium.ttf",
     "CaliberText-Regular.ttf",
 )
+CALIBER_FONT_SHA256: dict[str, str] = {
+    "CaliberDisplay-Bold.woff2": "d3b3cecc85144a915fd491552df144804591939157b4354d8febcc92c3b3ce31",
+    "CaliberDisplay-Bold.ttf": "d2bb192e105cab655f994dc8d05ffd6c05692679c4cf8ea3a56c7c1ff9d10103",
+    "CaliberDisplay-SemiBold.woff2": "83b6920ba5acbdad10f682b60ff8e4a8c27f4c7cea34f96962f5195db43547ec",
+    "CaliberDisplay-SemiBold.ttf": "c7505163ccbb416bfc1d366fe00483146a7d4f8127d4315f1409f775fc848871",
+    "CaliberText-Medium.woff2": "17bac170c7a0a3197c4520844452e5ae56e72536401a2b5cd0e386385f67b350",
+    "CaliberText-Medium.ttf": "e6764964dd36e892f7decf14a3fcdc3b09761014796e950bb8c7bd76226e63d6",
+    "CaliberText-Regular.woff2": "6f0f5df375a4bb02c858ca0442a0f302f4a0cb47788824372b03003c928bdbe5",
+    "CaliberText-Regular.ttf": "a090ddf5f2051a67bf31ba1a3b27a580e80c64980e3b3d00f3855a20ad346891",
+}
 CALIBER_MANIFEST_ENTRIES: frozenset[tuple[str, int, str, str]] = frozenset({
     ("Caliber Display", 700, "CaliberDisplay-Bold.woff2", "CaliberDisplay-Bold.ttf"),
     ("Caliber Display", 600, "CaliberDisplay-SemiBold.woff2", "CaliberDisplay-SemiBold.ttf"),
@@ -1371,6 +1381,9 @@ def _check_fonts(root: Path, assets: Path) -> list[str]:
         msha = meta.get("sha256")
         if not isinstance(msha, str) or not _SHA256_RE.match(msha) or msha != got_sha:
             errors.append(f"profile/assets/fonts/{fname}: sha256 {got_sha[:12]} != manifest {str(msha)[:12]}")
+        pinned_sha = CALIBER_FONT_SHA256.get(fname)
+        if pinned_sha is None or got_sha != pinned_sha:
+            errors.append(f"profile/assets/fonts/{fname}: sha256 {got_sha[:12]} != canonical pin {str(pinned_sha)[:12]}")
     for fname in CALIBER_TTFS_EXPECTED:
         data, f_err = _read_contained_bytes(fonts_dir / fname, root, f"profile/assets/fonts/{fname}")
         if f_err is not None or data is None:
@@ -1390,6 +1403,9 @@ def _check_fonts(root: Path, assets: Path) -> list[str]:
         msha = meta.get("sha256")
         if not isinstance(msha, str) or not _SHA256_RE.match(msha) or msha != got_sha:
             errors.append(f"profile/assets/fonts/{fname}: sha256 {got_sha[:12]} != manifest {str(msha)[:12]}")
+        pinned_sha = CALIBER_FONT_SHA256.get(fname)
+        if pinned_sha is None or got_sha != pinned_sha:
+            errors.append(f"profile/assets/fonts/{fname}: sha256 {got_sha[:12]} != canonical pin {str(pinned_sha)[:12]}")
 
     css_raw, c_err = _read_contained_bytes(fonts_dir / "caliber-duo.css", root, "profile/assets/fonts/caliber-duo.css")
     if c_err is not None or css_raw is None:
@@ -1428,37 +1444,117 @@ def _strip_html_comments(text: str) -> tuple[str, bool]:
     return "".join(out), unclosed
 
 
+_DUAL_THEME_ASSET_RE = re.compile(r"^(.*)-(light|dark)\.(svg|gif|png|webp)$", re.I)
+_GH_MODE_FRAGMENTS = frozenset({"gh-light-mode-only", "gh-dark-mode-only"})
+_UNSAFE_HREF_SCHEME_RE = re.compile(r"^\s*(?:javascript|vbscript|data|file):", re.I)
+_MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^)\s]+))[^)\n]*\)")
+
+
+def _safe_urlsplit(url: str):
+    try:
+        return urlsplit(url)
+    except ValueError:
+        return None
+
+
+def _read_raster_dims(raw: bytes, ext: str, label: str) -> tuple[list[str], tuple[float, float] | None]:
+    low = ext.lower()
+    if low == ".gif":
+        if len(raw) < 10 or raw[:6] not in (b"GIF87a", b"GIF89a"):
+            return [f"{label}: invalid GIF header"], None
+        w, h = struct.unpack("<HH", raw[6:10])
+    elif low == ".png":
+        if len(raw) < 24 or raw[:8] != b"\x89PNG\r\n\x1a\n" or raw[12:16] != b"IHDR":
+            return [f"{label}: invalid PNG IHDR header"], None
+        w, h = struct.unpack(">II", raw[16:24])
+    elif low == ".webp":
+        if len(raw) < 30 or raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+            return [f"{label}: invalid WebP header"], None
+        chunk = raw[12:16]
+        if chunk == b"VP8X":
+            w = 1 + int.from_bytes(raw[24:27], "little")
+            h = 1 + int.from_bytes(raw[27:30], "little")
+        elif chunk == b"VP8L" and raw[20] == 0x2F:
+            bits = int.from_bytes(raw[21:25], "little")
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+        elif chunk == b"VP8 " and raw[23:26] == b"\x9d\x01\x2a":
+            w = struct.unpack("<H", raw[26:28])[0] & 0x3FFF
+            h = struct.unpack("<H", raw[28:30])[0] & 0x3FFF
+        else:
+            return [f"{label}: unsupported/invalid WebP chunk {chunk!r}"], None
+    else:
+        return [], None
+    if w <= 0 or h <= 0:
+        return [f"{label}: non-positive raster dimensions {w}x{h}"], None
+    return [], (float(w), float(h))
+
+
+def _dual_theme_split(asset_name: str | None) -> tuple[str, str] | None:
+    if not asset_name:
+        return None
+    m = _DUAL_THEME_ASSET_RE.match(asset_name)
+    if not m:
+        return None
+    return f"{m.group(1).lower()}.{m.group(3).lower()}", m.group(2).lower()
+
+
 class _PictureParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.pictures: list[dict[str, object]] = []
+        self.standalone_imgs: list[tuple[dict[str, str], str | None]] = []
         self._stack: list[dict[str, object]] = []
+        self._a_stack: list[str] = []
         self.unclosed = False
+        self.unclosed_a = False
 
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+    def _record_tag(self, tag: str, attrs: list[tuple[str, str | None]], *, self_closing: bool) -> None:
         t = tag.lower()
         amap: dict[str, str] = {}
         for k, v in attrs:
             amap.setdefault(k.lower(), v if v is not None else "")
-        if t == "picture":
-            self._stack.append({"sources": [], "imgs": []})
+        if t == "a" and not self_closing:
+            # HTML5 implicitly closes an open <a> when another <a> starts.
+            if self._a_stack:
+                self._a_stack.pop()
+            self._a_stack.append(amap.get("href", ""))
+        elif t == "picture":
+            parent_href = self._a_stack[-1] if self._a_stack else None
+            pic_obj: dict[str, object] = {"sources": [], "source_attrs": [], "imgs": [], "parent_href": parent_href}
+            if self_closing:
+                self.pictures.append(pic_obj)
+            else:
+                self._stack.append(pic_obj)
         elif self._stack:
             if t == "source" and "srcset" in amap:
                 self._stack[-1]["sources"].append(amap["srcset"])  # type: ignore[union-attr]
+                self._stack[-1]["source_attrs"].append(amap)  # type: ignore[union-attr]
             elif t == "img":
                 self._stack[-1]["imgs"].append(amap)  # type: ignore[union-attr]
+        elif t == "img":
+            parent_href = self._a_stack[-1] if self._a_stack else None
+            self.standalone_imgs.append((amap, parent_href))
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._record_tag(tag, attrs, self_closing=False)
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.handle_starttag(tag, attrs)
+        self._record_tag(tag, attrs, self_closing=True)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "picture" and self._stack:
+        t = tag.lower()
+        if t == "picture" and self._stack:
             self.pictures.append(self._stack.pop())
+        elif t == "a" and self._a_stack:
+            self._a_stack.pop()
 
     def close(self) -> None:
         super().close()
         if self._stack:
             self.unclosed = True
+        if self._a_stack:
+            self.unclosed_a = True
 
 
 def _resolve_asset_ref(ref: str, assets: Path, root: Path) -> Path | None:
@@ -1647,7 +1743,10 @@ def _check_shields_url(url: str) -> list[str]:
         if clean in seen:
             continue
         seen.add(clean)
-        sp = urlsplit(clean)
+        sp = _safe_urlsplit(clean)
+        if sp is None:
+            errors.append(f"profile/README.md: malformed shields badge URL {clean!r}")
+            continue
         cand_segs: list[str] = []
         seen_raw_segs: set[str] = set()
         for path_src in (sp.path, _unquote_stable(sp.path)):
@@ -1809,13 +1908,62 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
     pic_parser.close()
     if pic_parser.unclosed:
         errors.append("profile/README.md: unclosed <picture> tag")
+    if pic_parser.unclosed_a:
+        errors.append("profile/README.md: unclosed <a> tag")
+
+    for md_img in _MD_IMAGE_RE.finditer(stripped_html):
+        md_target = (md_img.group(1) or md_img.group(2) or "").strip()
+        md_sp = _safe_urlsplit(md_target)
+        md_frag = md_sp.fragment if md_sp is not None else ""
+        md_asset = _extract_svg_name_from_ref(md_target)
+        if md_asset is not None or md_frag in _GH_MODE_FRAGMENTS:
+            errors.append(
+                f"profile/README.md: Markdown image syntax {md_target!r} cannot enforce Zero-CLS width/height; use HTML <img> with explicit integer width/height"
+            )
+
+    picture_shaft_pair = False
     for pic in pic_parser.pictures:
         imgs: list[dict[str, str]] = pic["imgs"]  # type: ignore[assignment]
         sources: list[str] = pic["sources"]  # type: ignore[assignment]
+        source_attrs: list[dict[str, str]] = pic.get("source_attrs", [])  # type: ignore[assignment]
+        pic_parent_href: str | None = pic.get("parent_href")  # type: ignore[assignment]
+        if pic_parent_href is not None:
+            if _UNSAFE_HREF_SCHEME_RE.match(pic_parent_href):
+                errors.append(f"profile/README.md: unsafe href scheme on <a> wrapping <picture>: {pic_parent_href!r}")
+            p_sp = _safe_urlsplit(pic_parent_href.strip())
+            if p_sp is None:
+                errors.append(f"profile/README.md: malformed <a> href wrapping <picture>: {pic_parent_href!r}")
+            elif p_sp.fragment in _GH_MODE_FRAGMENTS:
+                errors.append(f"profile/README.md: <picture> must not be wrapped in #{p_sp.fragment} <a>")
+        for sattr in source_attrs:
+            media_val = sattr.get("media", "").strip().lower()
+            for cand in sattr.get("srcset", "").split(","):
+                ss_tok = cand.strip().split()[0] if cand.strip() else ""
+                ss_sp = _safe_urlsplit(ss_tok)
+                if ss_sp is None:
+                    errors.append(f"profile/README.md: malformed <source> srcset URL {ss_tok!r}")
+                    continue
+                if ss_sp.fragment in _GH_MODE_FRAGMENTS:
+                    errors.append(f"profile/README.md: <picture> <source> must not mix #{ss_sp.fragment} with <picture>")
+                s_dual = _dual_theme_split(_extract_svg_name_from_ref(ss_tok))
+                if s_dual is not None:
+                    _, s_theme = s_dual
+                    expected_media = f"prefers-color-scheme: {s_theme}"
+                    if expected_media not in re.sub(r"\s+", " ", media_val):
+                        errors.append(
+                            f"profile/README.md: <picture> <source> for {s_theme} asset {ss_tok!r} must declare media '({expected_media})'"
+                        )
         if not imgs:
             errors.append("profile/README.md: <picture> missing fallback <img>")
             continue
         for img in imgs:
+            if not img.get("alt", "").strip():
+                errors.append(f"profile/README.md: <picture> <img> {img.get('src', '')!r} missing non-empty alt attribute")
+            img_sp = _safe_urlsplit(img.get("src", "").strip())
+            if img_sp is None:
+                errors.append(f"profile/README.md: malformed <picture> <img> src {img.get('src', '')!r}")
+            elif img_sp.fragment in _GH_MODE_FRAGMENTS:
+                errors.append(f"profile/README.md: <picture> <img> must not mix #{img_sp.fragment} with <picture>")
             w_s = img.get("width", "").strip()
             h_s = img.get("height", "").strip()
             if not _POS_INT_RE.match(w_s) or not _POS_INT_RE.match(h_s) or len(w_s) > 9 or len(h_s) > 9:
@@ -1839,6 +1987,8 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
             if not checked_svgs:
                 errors.append(f"profile/README.md: <picture> <img> src {img.get('src', '')!r} does not resolve to known SVG lockup")
                 continue
+            if "shaft-lockup-light.svg" in checked_svgs and "shaft-lockup-dark.svg" in checked_svgs:
+                picture_shaft_pair = True
             for sname in checked_svgs:
                 sw, sh = svg_dims[sname]
                 svg_ratio = sw / sh
@@ -1846,6 +1996,110 @@ def _check_readme(root: Path, assets: Path, svg_dims: dict[str, tuple[float, flo
                     errors.append(
                         f"profile/README.md: <picture> <img> {iw}x{ih} ratio {img_ratio:.4f} mismatches {sname} ratio {svg_ratio:.4f}"
                     )
+
+    standalone_pairs: dict[str, dict[str, list[tuple[int, int] | None]]] = {}
+    for img, parent_href in pic_parser.standalone_imgs:
+        src = img.get("src", "").strip()
+        src_sp = _safe_urlsplit(src)
+        if src_sp is None:
+            errors.append(f"profile/README.md: malformed <img> src URL {src!r}")
+            continue
+        src_frag = src_sp.fragment
+        href_frag = ""
+        href_asset: str | None = None
+        if parent_href is not None:
+            p_href = parent_href.strip()
+            if _UNSAFE_HREF_SCHEME_RE.match(p_href):
+                errors.append(f"profile/README.md: unsafe href scheme on <a> wrapping <img>: {p_href!r}")
+            href_sp = _safe_urlsplit(p_href)
+            if href_sp is None:
+                errors.append(f"profile/README.md: malformed <a> href URL {p_href!r}")
+            else:
+                href_frag = href_sp.fragment
+                href_asset = _extract_svg_name_from_ref(p_href)
+        asset_name = _extract_svg_name_from_ref(src)
+        srcset_assets: list[str] = []
+        if img.get("srcset"):
+            for cand in img["srcset"].split(","):
+                ss_tok = cand.strip().split()[0] if cand.strip() else ""
+                ss_name = _extract_svg_name_from_ref(ss_tok)
+                if ss_name and ss_name not in srcset_assets:
+                    srcset_assets.append(ss_name)
+        is_gh_mode = src_frag in _GH_MODE_FRAGMENTS or href_frag in _GH_MODE_FRAGMENTS
+        if asset_name is None and not srcset_assets and not is_gh_mode:
+            continue
+
+        w_s = img.get("width", "").strip()
+        h_s = img.get("height", "").strip()
+        dims_pair: tuple[int, int] | None = None
+        if not _POS_INT_RE.match(w_s) or not _POS_INT_RE.match(h_s) or len(w_s) > 9 or len(h_s) > 9:
+            errors.append(
+                f"profile/README.md: Zero-CLS <img> {src!r} must have positive integer width/height, got {w_s!r}x{h_s!r}"
+            )
+        else:
+            iw, ih = int(w_s), int(h_s)
+            dims_pair = (iw, ih)
+            checked_assets = ([asset_name] if asset_name else []) + [a for a in srcset_assets if a != asset_name]
+            for aname in checked_assets:
+                if aname in svg_dims:
+                    mw, mh = svg_dims[aname]
+                    img_ratio = iw / ih
+                    asset_ratio = mw / mh
+                    if abs(img_ratio - asset_ratio) / asset_ratio > 0.02:
+                        errors.append(
+                            f"profile/README.md: Zero-CLS <img> {iw}x{ih} ratio {img_ratio:.4f} mismatches {aname} ratio {asset_ratio:.4f}"
+                        )
+
+        if not img.get("alt", "").strip():
+            errors.append(f"profile/README.md: Zero-CLS <img> {src!r} missing non-empty alt attribute")
+
+        dual = _dual_theme_split(asset_name)
+        if dual is not None:
+            stem, theme = dual
+            expected_frag = f"gh-{theme}-mode-only"
+            if src_frag != expected_frag:
+                errors.append(
+                    f"profile/README.md: dual-theme <img> {asset_name} must use fragment #{expected_frag}, got #{src_frag or '<none>'}"
+                )
+            if parent_href is not None:
+                if href_frag != expected_frag:
+                    errors.append(
+                        f"profile/README.md: enclosing <a> for {asset_name} must use fragment #{expected_frag}, got #{href_frag or '<none>'}"
+                    )
+                href_dual = _dual_theme_split(href_asset)
+                if href_dual is not None and href_dual[1] != theme:
+                    errors.append(
+                        f"profile/README.md: enclosing <a> target {href_asset} theme ({href_dual[1]}) mismatches <img> {asset_name} ({theme})"
+                    )
+            standalone_pairs.setdefault(stem, {}).setdefault(theme, []).append(dims_pair)
+        elif is_gh_mode and parent_href is not None and src_frag != href_frag:
+            errors.append(
+                f"profile/README.md: mismatched #gh-*-mode-only fragments between <a> (#{href_frag or '<none>'}) and <img> (#{src_frag or '<none>'})"
+            )
+
+    for stem, by_theme in sorted(standalone_pairs.items()):
+        if "light" not in by_theme:
+            errors.append(f"profile/README.md: dual-theme #gh-*-mode-only pair for {stem} missing light variant")
+        if "dark" not in by_theme:
+            errors.append(f"profile/README.md: dual-theme #gh-*-mode-only pair for {stem} missing dark variant")
+        if "light" in by_theme and "dark" in by_theme:
+            light_dims = by_theme["light"]
+            dark_dims = by_theme["dark"]
+            if len(light_dims) != len(dark_dims):
+                errors.append(
+                    f"profile/README.md: dual-theme #gh-*-mode-only pair for {stem} count mismatch (light={len(light_dims)}, dark={len(dark_dims)})"
+                )
+            elif all(d is not None for d in light_dims + dark_dims) and light_dims != dark_dims:
+                errors.append(
+                    f"profile/README.md: Zero-CLS light/dark dimension mismatch for {stem} (light={light_dims}, dark={dark_dims})"
+                )
+
+    shaft_standalone = standalone_pairs.get("shaft-lockup.svg", {})
+    has_standalone_shaft_pair = "light" in shaft_standalone and "dark" in shaft_standalone
+    if not picture_shaft_pair and not has_standalone_shaft_pair:
+        errors.append(
+            "profile/README.md: missing dual-theme SHAFT Engine lockup pair (shaft-lockup-light.svg + shaft-lockup-dark.svg)"
+        )
     return errors
 
 
@@ -1882,6 +2136,18 @@ def check_repo(root: Path) -> list[str]:
                 errors.append(f"profile/assets/{fname}: lockup sha256 {got_sha[:12]} != canonical {expected_sha[:12]}")
         if dims is not None and dims[0] > 0 and dims[1] > 0:
             svg_dims[fname] = dims
+    for raster_path in sorted(
+        p for p in assets.rglob("*") if p.is_file() and not p.is_symlink() and p.suffix.lower() in {".gif", ".png", ".webp"}
+    ):
+        rel_key = raster_path.relative_to(assets).as_posix()
+        r_raw, r_err = _read_contained_bytes(raster_path, root, f"profile/assets/{rel_key}")
+        if r_err is not None or r_raw is None:
+            errors.append(r_err or f"profile/assets/{rel_key}: unreadable")
+            continue
+        r_errs, r_dims = _read_raster_dims(r_raw, raster_path.suffix, f"profile/assets/{rel_key}")
+        errors.extend(r_errs)
+        if r_dims is not None:
+            svg_dims[rel_key] = r_dims
     errors.extend(_check_fonts(root, assets))
     errors.extend(_check_readme(root, assets, svg_dims))
     return errors

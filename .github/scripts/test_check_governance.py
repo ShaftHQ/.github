@@ -6,6 +6,8 @@ import contextlib
 import importlib.util
 import json
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +32,9 @@ class GovernanceCheckTest(unittest.TestCase):
                 "SECURITY.md",
                 "SUPPORT.md",
                 "CODE_OF_CONDUCT.md",
+                ".github/PULL_REQUEST_TEMPLATE.md",
+                ".github/ISSUE_TEMPLATE/config.yml",
+                ".github/ISSUE_TEMPLATE/legacy_redirect.yml",
                 ".github/rulesets/main-brand-assets.json",
                 ".github/workflows/brand-assets.yml",
             ):
@@ -140,6 +145,204 @@ jobs:
             (root / "SECURITY.md").symlink_to(outside)
             errs_sym = mod.check_repo(root)
             self.assertTrue(any("symlink" in e for e in errs_sym), errs_sym)
+
+    def test_issue18_rejects_bad_issue_config_yaml_and_missing_redirects(self) -> None:
+        # blank_issues_enabled: true rejected
+        with self._temp_repo() as root:
+            cfg = root / ".github/ISSUE_TEMPLATE/config.yml"
+            cfg.write_text(cfg.read_text(encoding="utf-8").replace("blank_issues_enabled: false", "blank_issues_enabled: true"), encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("blank_issues_enabled" in e for e in errs), errs)
+
+        # Missing canonical redirect target URL rejected
+        with self._temp_repo() as root:
+            cfg = root / ".github/ISSUE_TEMPLATE/config.yml"
+            cfg.write_text(
+                cfg.read_text(encoding="utf-8").replace(
+                    "https://github.com/ShaftHQ/shafthq.github.io/issues",
+                    "https://example.com/wrong-docs",
+                ),
+                encoding="utf-8",
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("shafthq.github.io/issues" in e for e in errs), errs)
+
+        # Tab indentation and unbalanced quotes in config.yml rejected
+        with self._temp_repo() as root:
+            cfg = root / ".github/ISSUE_TEMPLATE/config.yml"
+            cfg.write_text("blank_issues_enabled: false\ncontact_links:\n\t- name: \"unclosed\n", encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("tab indentation" in e for e in errs), errs)
+
+        with self._temp_repo() as root:
+            cfg = root / ".github/ISSUE_TEMPLATE/config.yml"
+            cfg.write_text("blank_issues_enabled: false\ncontact_links:\n  - name: \"unclosed\n", encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("unbalanced quotes" in e for e in errs), errs)
+
+    def test_issue18_rejects_broken_markdown_links_fences_and_closing_verbs(self) -> None:
+        # Broken relative link in SUPPORT.md
+        with self._temp_repo() as root:
+            sp = root / "SUPPORT.md"
+            sp.write_text(sp.read_text(encoding="utf-8") + "\nSee [missing](DOES_NOT_EXIST.md).\n", encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("broken relative link" in e for e in errs), errs)
+
+        # Disallowed http:// link in SECURITY.md
+        with self._temp_repo() as root:
+            sec = root / "SECURITY.md"
+            sec.write_text(sec.read_text(encoding="utf-8") + "\nSee [legacy](http://example.com/vuln).\n", encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("disallowed link scheme" in e for e in errs), errs)
+
+        # Unclosed code fence in PULL_REQUEST_TEMPLATE.md
+        with self._temp_repo() as root:
+            pr = root / ".github/PULL_REQUEST_TEMPLATE.md"
+            pr.write_text(pr.read_text(encoding="utf-8") + "\n```bash\necho broken\n", encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("unclosed Markdown fenced code block" in e for e in errs), errs)
+
+        # Closing verb adjacent to numeric issue ID in PULL_REQUEST_TEMPLATE.md
+        with self._temp_repo() as root:
+            pr = root / ".github/PULL_REQUEST_TEMPLATE.md"
+            pr.write_text(pr.read_text(encoding="utf-8") + "\n- Do not close AutomatestHQ/chaos-engine#1454\n", encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("closing verb adjacent to a numeric issue reference" in e for e in errs), errs)
+
+        # Legacy PascalCase product name in CODE_OF_CONDUCT.md
+        with self._temp_repo() as root:
+            coc = root / "CODE_OF_CONDUCT.md"
+            coc.write_text(coc.read_text(encoding="utf-8") + "\nMaintained by ChaosEngine team.\n", encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("ChaosEngine" in e for e in errs), errs)
+
+        # Invalid issue form field type and broken markdown link inside legacy_redirect.yml
+        with self._temp_repo() as root:
+            form = root / ".github/ISSUE_TEMPLATE/legacy_redirect.yml"
+            form.write_text(
+                form.read_text(encoding="utf-8").replace(
+                    "type: dropdown",
+                    "type: unsupported_widget",
+                ).replace(
+                    "https://github.com/ShaftHQ/.github/blob/main/SECURITY.md",
+                    "MISSING_LOCAL.md",
+                ),
+                encoding="utf-8",
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("unsupported_widget" in e for e in errs), errs)
+            self.assertTrue(any("broken relative link" in e for e in errs), errs)
+
+    def test_issue18_cli_e2e_deterministic_exit_codes(self) -> None:
+        ok_res = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--root", str(REPO_ROOT)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+        self.assertIn("GOVERNANCE_PASS", ok_res.stdout)
+
+        with self._temp_repo() as root:
+            (root / ".github/PULL_REQUEST_TEMPLATE.md").unlink()
+            fail_res = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(fail_res.returncode, 1, fail_res.stdout)
+            self.assertIn("GOVERNANCE_FAIL", fail_res.stderr)
+            self.assertIn("PULL_REQUEST_TEMPLATE.md", fail_res.stderr)
+
+    def test_adv_review_workflow_quoted_keys_flow_steps_and_job_permissions(self) -> None:
+        # P1-2: quoted YAML keys cannot bypass SHA pin or persist-credentials
+        wf_quoted = """name: QuotedBypass
+on: [push]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - 'uses': actions/setup-python@v5
+      - "uses": actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+"""
+        _, errs = mod._parse_workflow(wf_quoted, "quoted.yml")
+        self.assertTrue(any("unpinned action" in e for e in errs), errs)
+        self.assertTrue(any("persist-credentials: false" in e for e in errs), errs)
+
+        # P2-9 & P2-10: Unicode digit timeout, per-step flow checkout isolation, job-level write permission
+        wf_flow = """name: FlowIsolation
+on: [push]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: ²
+    steps: [{ name: "persist-credentials: false", uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" }]
+"""
+        _, errs2 = mod._parse_workflow(wf_flow, "flow2.yml")
+        self.assertTrue(any("job-level permission" in e for e in errs2), errs2)
+        self.assertTrue(any("timeout-minutes" in e for e in errs2), errs2)
+        self.assertTrue(any("persist-credentials: false" in e for e in errs2), errs2)
+
+    def test_adv_review_issue_templates_and_markdown_hardening(self) -> None:
+        # P2-3: duplicate contact_links key in config.yml
+        with self._temp_repo() as root:
+            cfg = root / ".github/ISSUE_TEMPLATE/config.yml"
+            cfg.write_text(
+                cfg.read_text(encoding="utf-8")
+                + '\ncontact_links:\n  - name: Shadow\n    url: https://example.com/shadow\n    about: Shadow\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(any("duplicate key 'contact_links'" in e for e in mod.check_repo(root)))
+
+        # P2-4: duplicate attributes.value and 1-space block scalar indentation in form
+        with self._temp_repo() as root:
+            form = root / ".github/ISSUE_TEMPLATE/legacy_redirect.yml"
+            form.write_text(
+                form.read_text(encoding="utf-8").replace(
+                    "      value: |\n",
+                    "      value: |\n        [bad](NO_SUCH.md)\n      value: safe\n",
+                    1,
+                ),
+                encoding="utf-8",
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("duplicate attributes key 'value'" in e for e in errs), errs)
+
+        # P2-5: substring-spoofed canonical redirect URL rejected
+        with self._temp_repo() as root:
+            sp = root / "SUPPORT.md"
+            sp.write_text(
+                sp.read_text(encoding="utf-8").replace(
+                    "https://github.com/AutomatestHQ/shaft/issues",
+                    "https://github.com/AutomatestHQ/shaft/issues.evil.example",
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(any("missing exact canonical redirect link" in e for e in mod.check_repo(root)))
+
+        # P2-6, P2-7, P2-8, P2-9: full URL closing verb, HTML entity brand bypass, backtick /home leak, IPv6 URL crash
+        with self._temp_repo() as root:
+            pr = root / ".github/PULL_REQUEST_TEMPLATE.md"
+            pr.write_text(
+                pr.read_text(encoding="utf-8")
+                + "\nCloses https://github.com/AutomatestHQ/chaos-engine/issues/1454\n"
+                + "Chaos&#x45;ngine\n"
+                + "See `/home/alice/secret` and [ipv6](https://[bad).\n",
+                encoding="utf-8",
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("closing verb adjacent" in e for e in errs), errs)
+            self.assertTrue(any("ChaosEngine" in e for e in errs), errs)
+            self.assertTrue(any("local home path" in e for e in errs), errs)
+            self.assertTrue(any("malformed URL" in e for e in errs), errs)
 
 
 if __name__ == "__main__":
