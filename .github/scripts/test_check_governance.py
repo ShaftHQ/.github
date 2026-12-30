@@ -32,11 +32,13 @@ class GovernanceCheckTest(unittest.TestCase):
                 "SECURITY.md",
                 "SUPPORT.md",
                 "CODE_OF_CONDUCT.md",
+                ".github/dependabot.yml",
                 ".github/PULL_REQUEST_TEMPLATE.md",
                 ".github/ISSUE_TEMPLATE/config.yml",
                 ".github/ISSUE_TEMPLATE/legacy_redirect.yml",
                 ".github/rulesets/main-brand-assets.json",
                 ".github/workflows/brand-assets.yml",
+                ".github/workflows/live-link-probe.yml",
             ):
                 src = REPO_ROOT / rel
                 dst = root / rel
@@ -118,7 +120,9 @@ jobs:
         with self._temp_repo() as root:
             rs = root / ".github/rulesets/main-brand-assets.json"
             data = json.loads(rs.read_text(encoding="utf-8"))
-            data["rules"][0]["parameters"]["required_status_checks"][0]["context"] = "stale-check"
+            for r in data["rules"]:
+                if r.get("type") == "required_status_checks":
+                    r["parameters"]["required_status_checks"][0]["context"] = "stale-check"
             rs.write_text(json.dumps(data), encoding="utf-8")
             errs = mod.check_repo(root)
             self.assertTrue(any("not found in workflow jobs" in e for e in errs), errs)
@@ -343,6 +347,243 @@ jobs:
             self.assertTrue(any("ChaosEngine" in e for e in errs), errs)
             self.assertTrue(any("local home path" in e for e in errs), errs)
             self.assertTrue(any("malformed URL" in e for e in errs), errs)
+
+    def test_issue21_workflow_security_lint_and_dependabot_hardening(self) -> None:
+        # Injected unpinned-tag fixture fails deterministically
+        with self._temp_repo() as root:
+            wf = root / ".github/workflows/brand-assets.yml"
+            wf.write_text(
+                wf.read_text(encoding="utf-8").replace(
+                    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, node24",
+                    "actions/checkout@v4",
+                ),
+                encoding="utf-8",
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("unpinned action 'actions/checkout@v4'" in e for e in errs), errs)
+
+        # Inline, multiline block-scalar, and flow-step unsafe ${{ github.event.* }} interpolations rejected
+        wf_inject = """name: InjectTest
+on: [pull_request]
+permissions: { contents: read }
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "${{ github.event.pull_request.title }}"
+      - name: Multiline injection
+        run: |
+          echo "ok"
+          echo ${{ github.event.issue.body }}
+          echo ${{ github.head_ref }}
+          echo ${{ inputs.target }}
+      - { run: "echo ${{ github['event']['head_commit']['message'] }}" }
+"""
+        _, errs_inj = mod._parse_workflow(wf_inject, "inject.yml")
+        self.assertEqual(len([e for e in errs_inj if "unsafe shell interpolation" in e]), 5, errs_inj)
+
+        # Flow-style top-level permissions: { contents: read } passes; write rejected
+        wf_flow_perm_write = """name: PermWrite
+on: [push]
+permissions: { contents: write }
+jobs:
+  j:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo safe
+"""
+        _, errs_pw = mod._parse_workflow(wf_flow_perm_write, "pw.yml")
+        self.assertTrue(any("least-privilege" in e for e in errs_pw), errs_pw)
+
+        # Missing or misconfigured .github/dependabot.yml rejected
+        with self._temp_repo() as root:
+            dep = root / ".github/dependabot.yml"
+            dep.unlink()
+            self.assertTrue(any("dependabot.yml" in e for e in mod.check_repo(root)))
+
+            dep.write_text(
+                'version: 2\nupdates:\n  - package-ecosystem: "github-actions"\n    directory: "/"\n    schedule:\n      interval: "monthly"\n',
+                encoding="utf-8",
+            )
+            errs_dep = mod.check_repo(root)
+            self.assertTrue(any("schedule.interval 'weekly'" in e for e in errs_dep), errs_dep)
+
+    def test_issue22_ruleset_parity_merge_only_signatures_and_default_branch(self) -> None:
+        with self._temp_repo() as root:
+            rs = root / ".github/rulesets/main-brand-assets.json"
+            data = json.loads(rs.read_text(encoding="utf-8"))
+            data["conditions"]["ref_name"]["include"] = ["refs/heads/dev"]
+            data["rules"] = [
+                r for r in data["rules"] if r.get("type") not in ("required_signatures", "deletion")
+            ]
+            for r in data["rules"]:
+                if r.get("type") == "pull_request":
+                    r["parameters"]["allowed_merge_methods"] = ["squash"]
+                    r["parameters"]["required_review_thread_resolution"] = False
+            rs.write_text(json.dumps(data), encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("protect default branch" in e for e in errs), errs)
+            self.assertTrue(any("allowed_merge_methods" in e for e in errs), errs)
+            self.assertTrue(any("required_review_thread_resolution" in e for e in errs), errs)
+            self.assertTrue(any("required_signatures" in e for e in errs), errs)
+            self.assertTrue(any("deletion" in e for e in errs), errs)
+
+    def test_adv_r1_regressions_workflow_dependabot_and_ruleset_bypasses(self) -> None:
+        # Multiline plain run:, quote-aware '}}' bypass, toJSON(github), flow job, duplicate uses, docker tag, pull_request_target, with.script
+        wf_bypasses = """name: BypassSuite
+on:
+  pull_request_target:
+permissions: { contents: read }
+jobs:
+  real-job:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo ok &&
+          echo "${{ github.event.pull_request.title }}"
+      - run: echo "${{ format('{0}{1}', '}}', github.event.issue.title) }}"
+      - run: echo '${{ toJSON(github) }}'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - uses: docker://alpine:latest
+      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with:
+          script: |
+            console.log('${{ github.event.issue.title }}')
+  evil-flow: { runs-on: ubuntu-latest, steps: [{ uses: actions/checkout@v4 }] }
+"""
+        _, errs = mod._parse_workflow(wf_bypasses, "bypass.yml")
+        self.assertTrue(any("pull_request_target" in e for e in errs), errs)
+        self.assertGreaterEqual(len([e for e in errs if "unsafe shell interpolation" in e]), 4, errs)
+        self.assertTrue(any("duplicate step key 'uses'" in e for e in errs), errs)
+        self.assertTrue(any("persist-credentials: false" in e for e in errs), errs)
+        self.assertTrue(any("unpinned docker action" in e for e in errs), errs)
+        self.assertTrue(any("flow-style or inline job mapping" in e for e in errs), errs)
+
+        # Dependabot: duplicate updates, nested schedule.foo.interval, open-pull-requests-limit: 0; valid ignore list passes
+        with self._temp_repo() as root:
+            dep = root / ".github/dependabot.yml"
+            dep.write_text(
+                'version: 2\n'
+                'updates:\n'
+                '  - package-ecosystem: "github-actions"\n'
+                '    directory: "/"\n'
+                '    schedule:\n'
+                '      interval: "weekly"\n'
+                '    ignore:\n'
+                '      - dependency-name: "foo"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.check_dependabot(root), [])
+
+            dep.write_text(
+                'version: 2\n'
+                'updates:\n'
+                '  - package-ecosystem: "github-actions"\n'
+                '    directory: "/"\n'
+                '    open-pull-requests-limit: 0\n'
+                '    schedule:\n'
+                '      foo:\n'
+                '        interval: "weekly"\n'
+                'updates:\n'
+                '  - package-ecosystem: "npm"\n'
+                '    directory: "/"\n'
+                '    schedule:\n'
+                '      interval: "daily"\n',
+                encoding="utf-8",
+            )
+            errs_dep = mod.check_dependabot(root)
+            self.assertTrue(any("duplicate top-level key 'updates'" in e for e in errs_dep), errs_dep)
+            self.assertTrue(any("nested mapping 'foo' inside 'schedule'" in e for e in errs_dep), errs_dep)
+            self.assertTrue(any("open-pull-requests-limit" in e for e in errs_dep), errs_dep)
+
+        # Ruleset: enforcement=disabled, exclude main, duplicate JSON keys, bypass_actors non-empty
+        with self._temp_repo() as root:
+            rs = root / ".github/rulesets/main-brand-assets.json"
+            data = json.loads(rs.read_text(encoding="utf-8"))
+            data["enforcement"] = "disabled"
+            data["conditions"]["ref_name"]["exclude"] = ["refs/heads/main"]
+            data["bypass_actors"] = [{"actor_id": 1}]
+            rs.write_text(json.dumps(data), encoding="utf-8")
+            errs_rs = mod.check_repo(root)
+            self.assertTrue(any("'enforcement' must be 'active'" in e for e in errs_rs), errs_rs)
+            self.assertTrue(any("exclude' must not exempt default branch" in e for e in errs_rs), errs_rs)
+            self.assertTrue(any("'bypass_actors'" in e for e in errs_rs), errs_rs)
+
+            rs.write_text('{"name": "a", "name": "b"}', encoding="utf-8")
+            errs_dup = mod.check_repo(root)
+            self.assertTrue(any("duplicate JSON key" in e for e in errs_dup), errs_dup)
+
+    def test_adv_r2_nested_md_link_with_dup_tojson_inputs_fnmatch_and_empty_pr_contexts(self) -> None:
+        # P1-1: nested [![b](img)](javascript:alert(1)) in SUPPORT.md rejected
+        with self._temp_repo() as root:
+            sp = root / "SUPPORT.md"
+            sp.write_text(
+                sp.read_text(encoding="utf-8")
+                + "\n[![b](https://img.shields.io/badge/a-b-005596)](javascript:alert(1))\n",
+                encoding="utf-8",
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("disallowed link scheme" in e for e in errs), errs)
+
+        # P2-4, P2-5, P2-8: duplicate persist-credentials, multiline flow with:, toJSON(inputs), duplicate jobs/job-id
+        wf = """name: R2Bypasses
+on: [pull_request]
+permissions: { contents: read }
+jobs:
+  j1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          persist-credentials: true
+      - run: echo '${{ toJSON(inputs) }}'
+      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with: {
+          script: "console.log('hi')"
+        }
+  j1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo dup
+jobs:
+  j2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo dup-jobs
+"""
+        _, errs_wf = mod._parse_workflow(wf, "r2.yml")
+        self.assertTrue(any("duplicate 'with' key 'persist-credentials'" in e for e in errs_wf), errs_wf)
+        self.assertTrue(any("persist-credentials: false" in e for e in errs_wf), errs_wf)
+        self.assertTrue(any("unsafe shell interpolation" in e for e in errs_wf), errs_wf)
+        self.assertTrue(any("unsupported or multiline flow-style 'with:'" in e for e in errs_wf), errs_wf)
+        self.assertTrue(any("duplicate job id 'j1'" in e for e in errs_wf), errs_wf)
+        self.assertTrue(any("duplicate top-level 'jobs:'" in e for e in errs_wf), errs_wf)
+
+        # P2-6, P2-7, P3-11: empty PR contexts fails ruleset check, fnmatch exclude fails, quoted dependabot version fails
+        with self._temp_repo() as root:
+            wf_path = root / ".github/workflows/brand-assets.yml"
+            wf_path.write_text(
+                wf_path.read_text(encoding="utf-8").replace("  pull_request:\n", ""),
+                encoding="utf-8",
+            )
+            rs = root / ".github/rulesets/main-brand-assets.json"
+            data = json.loads(rs.read_text(encoding="utf-8"))
+            data["conditions"]["ref_name"]["exclude"] = ["refs/heads/m*"]
+            rs.write_text(json.dumps(data), encoding="utf-8")
+            dep = root / ".github/dependabot.yml"
+            dep.write_text(dep.read_text(encoding="utf-8").replace("version: 2", 'version: "2"'), encoding="utf-8")
+
+            errs_all = mod.check_repo(root)
+            self.assertTrue(any("not found in workflow jobs" in e for e in errs_all), errs_all)
+            self.assertTrue(any("exclude' must not exempt default branch" in e for e in errs_all), errs_all)
+            self.assertTrue(any("'version' must be 2" in e for e in errs_all), errs_all)
 
 
 if __name__ == "__main__":

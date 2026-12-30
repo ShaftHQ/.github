@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import html
 import json
 import re
@@ -13,8 +14,19 @@ from typing import Any
 from urllib.parse import urlsplit
 
 PINNED_ACTION_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_./-]+)?@[0-9a-f]{40}$")
+DOCKER_PINNED_RE = re.compile(r"^docker://[^\s@]+@sha256:[0-9a-f]{64}$")
 DEPRECATED_NODE_COMMENT_RE = re.compile(r"\bnode(?:\.js)?\s*(?:12|16|20)\b", re.IGNORECASE)
 FLOW_USES_RE = re.compile(r"(?:^|[{,\s])['\"]?uses['\"]?\s*:\s*(['\"]?)([^'\"}\],\s]+)\1")
+UNTRUSTED_RUN_EXPR_RE = re.compile(
+    r"\b(?:github\s*(?:\.\s*event|\[\s*['\"]event['\"]\s*\])"
+    r"|github\s*(?:\.\s*head_ref|\[\s*['\"]head_ref['\"]\s*\])"
+    r"|github\s*(?:\.\s*ref_name|\[\s*['\"]ref_name['\"]\s*\])"
+    r"|inputs\s*(?:\.|\[)"
+    r"|tojson\s*\(\s*(?:github|inputs)\s*\))",
+    re.IGNORECASE,
+)
+FORBIDDEN_MAIN_EXCLUDES = frozenset({"refs/heads/main", "~DEFAULT_BRANCH", "refs/heads/*", "*", "~ALL"})
+DEPENDABOT_PATH = ".github/dependabot.yml"
 
 # Verified Node 24 commit SHAs for core GitHub Actions (fail-closed allowlist for core actions).
 APPROVED_NODE24_CORE_ACTIONS: dict[str, frozenset[str]] = {
@@ -98,7 +110,8 @@ CLOSING_VERB_NUMERIC_ISSUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-MD_LINK_OR_IMG_RE = re.compile(r"!?\[([^\]]*)\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
+MD_IMG_RE = re.compile(r"!\[[^\]]*\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
+MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
 MD_REF_DEF_RE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(\S+)")
 MD_AUTOLINK_RE = re.compile(r"<((?:https?|mailto|javascript|vbscript|data|file):[^>\s]+)>", re.IGNORECASE)
 RAW_URL_RE = re.compile(r"https?://[^\s)>'\"]+", re.IGNORECASE)
@@ -273,26 +286,43 @@ def _validate_flow_step_obj(obj_str: str, comment: str, label: str, lineno: int,
     if not balanced:
         errors.append(f"{label}:{lineno}: unbalanced or multiline flow-style step mapping '{s}'")
         return
-    uses_act: str | None = None
+    seen_keys: set[str] = set()
+    checkout_seen = False
     persist_false = False
     for entry in entries:
         kv = _split_yaml_kv(entry)
         if kv is None:
             continue
         ek, ev = kv
+        if ek in seen_keys:
+            errors.append(f"{label}:{lineno}: duplicate step key '{ek}' in flow-style step")
+        seen_keys.add(ek)
         if ek == "uses":
-            uses_act = _validate_action_ref(_unquote_yaml_scalar(ev), comment, label, lineno, errors)
+            act = _validate_action_ref(_unquote_yaml_scalar(ev), comment, label, lineno, errors)
+            if act == "actions/checkout":
+                checkout_seen = True
+        elif ek == "run":
+            _scan_run_expressions(_unquote_yaml_scalar(ev), label, lineno, errors)
         elif ek == "with":
             if ev.startswith("{") and ev.endswith("}"):
                 w_entries, w_bal = _split_flow_items(ev[1:-1])
                 if not w_bal:
                     errors.append(f"{label}:{lineno}: unbalanced flow-style 'with:' mapping")
                     continue
+                w_seen: set[str] = set()
                 for we in w_entries:
                     wkv = _split_yaml_kv(we)
-                    if wkv and wkv[0] == "persist-credentials" and _unquote_yaml_scalar(wkv[1]).lower() == "false":
-                        persist_false = True
-    if uses_act == "actions/checkout" and not persist_false:
+                    if wkv:
+                        if wkv[0] in w_seen:
+                            errors.append(f"{label}:{lineno}: duplicate 'with' key '{wkv[0]}'")
+                        w_seen.add(wkv[0])
+                        if wkv[0] == "persist-credentials":
+                            persist_false = _unquote_yaml_scalar(wkv[1]).lower() == "false"
+                        elif wkv[0] == "script":
+                            _scan_run_expressions(_unquote_yaml_scalar(wkv[1]), label, lineno, errors)
+            else:
+                errors.append(f"{label}:{lineno}: unsupported flow-style 'with:' value '{ev}'")
+    if checkout_seen and not persist_false:
         errors.append(f"{label}:{lineno}: actions/checkout must set `persist-credentials: false`")
 
 
@@ -310,7 +340,13 @@ def _validate_flow_steps_seq(rhs: str, comment: str, label: str, lineno: int, er
 
 
 def _validate_action_ref(action_ref: str, comment: str, label: str, lineno: int, errors: list[str]) -> str | None:
-    if action_ref.startswith("./") or action_ref.startswith("docker://"):
+    if action_ref.startswith("./"):
+        return None
+    if action_ref.startswith("docker://"):
+        if not DOCKER_PINNED_RE.match(action_ref):
+            errors.append(
+                f"{label}:{lineno}: unpinned docker action '{action_ref}' (must pin to '@sha256:<64-hex>')"
+            )
         return None
     if not PINNED_ACTION_RE.match(action_ref):
         errors.append(
@@ -333,10 +369,92 @@ def _validate_action_ref(action_ref: str, comment: str, label: str, lineno: int,
     return action_name
 
 
+def _load_json_no_dup_keys(text: str) -> Any:
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+
+    return json.loads(text, object_pairs_hook=_hook)
+
+
 def _scan_leaks(text: str, label: str, errors: list[str]) -> None:
     for leak_name, pat in FORBIDDEN_LEAK_PATTERNS:
         if pat.search(text):
             errors.append(f"{label}: contains forbidden {leak_name}")
+
+
+def _iter_gha_expressions(script_text: str) -> list[str]:
+    """Quote-aware scanner for GitHub Actions '${{ ... }}' expressions (handles '}}' inside single quotes)."""
+    exprs: list[str] = []
+    i = 0
+    n = len(script_text)
+    while i < n:
+        start = script_text.find("${{", i)
+        if start == -1:
+            break
+        j = start + 3
+        in_single = False
+        found_end = -1
+        while j < n:
+            ch = script_text[j]
+            if in_single:
+                if ch == "'":
+                    if j + 1 < n and script_text[j + 1] == "'":
+                        j += 2
+                        continue
+                    in_single = False
+                j += 1
+                continue
+            if ch == "'":
+                in_single = True
+                j += 1
+                continue
+            if ch == "}" and j + 1 < n and script_text[j + 1] == "}":
+                found_end = j
+                break
+            j += 1
+        if found_end == -1:
+            exprs.append(script_text[start + 3 :])
+            break
+        exprs.append(script_text[start + 3 : found_end])
+        i = found_end + 2
+    return exprs
+
+
+def _scan_run_expressions(script_text: str, label: str, lineno: int, errors: list[str]) -> None:
+    for expr in _iter_gha_expressions(script_text):
+        if UNTRUSTED_RUN_EXPR_RE.search(expr):
+            errors.append(
+                f"{label}:{lineno}: unsafe shell interpolation '${{{{{expr.strip()}}}}}' in `run:` step (pass via `env:` instead)"
+            )
+
+
+def _validate_flow_permissions(rhs: str, label: str, lineno: int, scope: str, errors: list[str]) -> bool:
+    if rhs == "{}":
+        return True
+    entries, balanced = _split_flow_items(rhs[1:-1])
+    if not balanced or not entries:
+        errors.append(f"{label}:{lineno}: malformed flow-style {scope} permissions '{rhs}'")
+        return False
+    valid = False
+    for entry in entries:
+        pkv = _split_yaml_kv(entry)
+        if pkv is None:
+            errors.append(f"{label}:{lineno}: invalid {scope} permission scope '{entry}'")
+            return False
+        pval = _unquote_yaml_scalar(pkv[1])
+        if pval not in {"read", "none", "write"}:
+            errors.append(f"{label}:{lineno}: invalid {scope} permission scope '{entry}'")
+            return False
+        if pval == "write":
+            errors.append(f"{label}:{lineno}: {scope} permission must be least-privilege (no 'write': '{entry}')")
+            return False
+        valid = True
+    return valid
 
 
 def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
@@ -349,7 +467,10 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
     has_top_permissions = False
     permissions_valid = False
     in_top_permissions = False
+    in_on = False
 
+    seen_jobs_key = False
+    seen_job_ids: set[str] = set()
     in_jobs = False
     current_job_id: str | None = None
     current_job_display_name: str | None = None
@@ -363,24 +484,54 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
     in_steps = False
     steps_key_indent = -1
     step_item_indent: int | None = None
-    step_uses_action: str | None = None
-    step_uses_line = 0
+    step_seen_keys: set[str] = set()
+    step_with_seen_keys: set[str] = set()
+    step_checkout_line: int | None = None
     step_in_with = False
     step_with_indent = -1
+    step_with_child_indent: int | None = None
     step_persist_credentials_false = False
 
     block_scalar_parent_indent: int | None = None
+    block_scalar_is_run = False
+    block_scalar_start_line = 0
+    block_scalar_buf: list[str] = []
+
+    plain_run_indent: int | None = None
+    plain_run_line = 0
+    plain_run_buf: list[str] = []
+
+    def _flush_block_scalar() -> None:
+        nonlocal block_scalar_parent_indent, block_scalar_is_run, block_scalar_start_line, block_scalar_buf
+        if block_scalar_is_run and block_scalar_buf:
+            _scan_run_expressions("\n".join(block_scalar_buf), label, block_scalar_start_line, errors)
+        block_scalar_parent_indent = None
+        block_scalar_is_run = False
+        block_scalar_start_line = 0
+        block_scalar_buf = []
+
+    def _flush_plain_run() -> None:
+        nonlocal plain_run_indent, plain_run_line, plain_run_buf
+        if plain_run_buf:
+            _scan_run_expressions("\n".join(plain_run_buf), label, plain_run_line, errors)
+        plain_run_indent = None
+        plain_run_line = 0
+        plain_run_buf = []
 
     def _finalize_step() -> None:
-        nonlocal step_uses_action, step_uses_line, step_in_with, step_with_indent, step_persist_credentials_false
-        if step_uses_action == "actions/checkout" and not step_persist_credentials_false:
+        nonlocal step_seen_keys, step_with_seen_keys, step_checkout_line, step_in_with, step_with_indent, step_with_child_indent
+        nonlocal step_persist_credentials_false
+        _flush_plain_run()
+        if step_checkout_line is not None and not step_persist_credentials_false:
             errors.append(
-                f"{label}:{step_uses_line}: actions/checkout must set `persist-credentials: false`"
+                f"{label}:{step_checkout_line}: actions/checkout must set `persist-credentials: false`"
             )
-        step_uses_action = None
-        step_uses_line = 0
+        step_seen_keys = set()
+        step_with_seen_keys = set()
+        step_checkout_line = None
         step_in_with = False
         step_with_indent = -1
+        step_with_child_indent = None
         step_persist_credentials_false = False
 
     def _finalize_job() -> None:
@@ -415,8 +566,16 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
 
         if block_scalar_parent_indent is not None:
             if not stripped_raw or indent_raw > block_scalar_parent_indent:
+                if block_scalar_is_run:
+                    block_scalar_buf.append(raw_line)
                 continue
-            block_scalar_parent_indent = None
+            _flush_block_scalar()
+
+        if plain_run_indent is not None:
+            if not stripped_raw or indent_raw > plain_run_indent:
+                plain_run_buf.append(raw_line)
+                continue
+            _flush_plain_run()
 
         code, comment = _split_yaml_comment(raw_line)
         stripped = code.strip()
@@ -426,6 +585,13 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
 
         if in_top_permissions and indent == 0:
             in_top_permissions = False
+        if in_on and indent == 0:
+            in_on = False
+
+        if in_on and indent > 0:
+            if re.search(r"\bpull_request_target\b", stripped):
+                errors.append(f"{label}:{lineno}: forbidden high-risk trigger 'pull_request_target'")
+            continue
 
         if in_top_permissions and indent > 0:
             pkv = _split_yaml_kv(stripped)
@@ -446,15 +612,31 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
                     in_top_permissions = True
                 elif rhs == "read-all" or rhs == "{}":
                     permissions_valid = True
+                elif rhs.startswith("{") and rhs.endswith("}"):
+                    if _validate_flow_permissions(rhs, label, lineno, "top-level", errors):
+                        permissions_valid = True
                 elif rhs == "write-all":
                     errors.append(f"{label}:{lineno}: forbidden `permissions: write-all`")
                 else:
                     errors.append(f"{label}:{lineno}: unsupported top-level permissions value '{rhs}'")
                 continue
-            if top_kv is not None and top_kv[0] == "jobs" and not top_kv[1]:
-                in_jobs = True
+            if top_kv is not None and top_kv[0] == "on":
+                if not top_kv[1]:
+                    in_on = True
+                elif re.search(r"\bpull_request_target\b", top_kv[1]):
+                    errors.append(f"{label}:{lineno}: forbidden high-risk trigger 'pull_request_target'")
+                continue
+            if top_kv is not None and top_kv[0] == "jobs":
+                if seen_jobs_key:
+                    errors.append(f"{label}:{lineno}: duplicate top-level 'jobs:' key")
+                seen_jobs_key = True
+                if top_kv[1]:
+                    errors.append(f"{label}:{lineno}: flow-style top-level 'jobs:' is not allowed")
+                else:
+                    in_jobs = True
                 continue
             elif in_jobs:
+                _flush_block_scalar()
                 _finalize_job()
                 in_jobs = False
 
@@ -465,8 +647,17 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
 
         if indent > 0 and (current_job_indent is None or indent == current_job_indent):
             jkv = _split_yaml_kv(stripped)
-            if jkv is not None and not jkv[1] and re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", jkv[0]):
+            if jkv is not None and re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", jkv[0]):
+                if jkv[1]:
+                    errors.append(
+                        f"{label}:{lineno}: flow-style or inline job mapping '{jkv[0]}' is not allowed"
+                    )
+                    continue
+                if jkv[0] in seen_job_ids:
+                    errors.append(f"{label}:{lineno}: duplicate job id '{jkv[0]}'")
+                seen_job_ids.add(jkv[0])
                 current_job_indent = indent
+                _flush_block_scalar()
                 _finalize_job()
                 current_job_id = jkv[0]
                 continue
@@ -508,6 +699,8 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
                         job_perm_indent = indent
                     elif rhs_p == "write-all":
                         errors.append(f"{label}:{lineno}: job '{current_job_id}' forbidden `permissions: write-all`")
+                    elif rhs_p.startswith("{") and rhs_p.endswith("}"):
+                        _validate_flow_permissions(rhs_p, label, lineno, "job-level", errors)
                     elif rhs_p not in {"read-all", "{}"}:
                         errors.append(f"{label}:{lineno}: job '{current_job_id}' unsupported permissions value '{rhs_p}'")
                 elif ck == "timeout-minutes":
@@ -544,7 +737,7 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
                 if item_body.startswith("{"):
                     _validate_flow_step_obj(item_body, comment, label, lineno, errors)
                     continue
-                key_indent = indent + 2
+                key_indent = indent + (len(stripped) - len(item_body))
                 line_body = item_body
             else:
                 if _is_block_scalar_header(stripped):
@@ -556,28 +749,63 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
 
         if step_in_with and key_indent <= step_with_indent:
             step_in_with = False
+            step_with_child_indent = None
 
         skv = _split_yaml_kv(line_body)
 
         if step_in_with and key_indent > step_with_indent:
-            if skv is not None and skv[0] == "persist-credentials" and _unquote_yaml_scalar(skv[1]).lower() == "false":
-                step_persist_credentials_false = True
+            if step_with_child_indent is None:
+                step_with_child_indent = key_indent
+            if key_indent == step_with_child_indent and skv is not None:
+                if skv[0] in step_with_seen_keys:
+                    errors.append(f"{label}:{lineno}: duplicate 'with' key '{skv[0]}'")
+                step_with_seen_keys.add(skv[0])
+                if skv[0] == "persist-credentials":
+                    step_persist_credentials_false = _unquote_yaml_scalar(skv[1]).lower() == "false"
+                elif skv[0] == "script":
+                    if _is_block_scalar_header(line_body):
+                        block_scalar_parent_indent = key_indent
+                        block_scalar_is_run = True
+                        block_scalar_start_line = lineno
+                        block_scalar_buf = []
+                    else:
+                        plain_run_indent = key_indent
+                        plain_run_line = lineno
+                        plain_run_buf = [_unquote_yaml_scalar(skv[1])]
+                    continue
             if _is_block_scalar_header(line_body):
                 block_scalar_parent_indent = key_indent
             continue
 
+        if skv is not None:
+            if skv[0] in step_seen_keys:
+                errors.append(f"{label}:{lineno}: duplicate step key '{skv[0]}'")
+            step_seen_keys.add(skv[0])
+
         if skv is not None and skv[0] == "uses":
             action_ref = _unquote_yaml_scalar(skv[1])
             act = _validate_action_ref(action_ref, comment, label, lineno, errors)
-            if act is not None:
-                step_uses_action = act
-                step_uses_line = lineno
+            if act == "actions/checkout" and step_checkout_line is None:
+                step_checkout_line = lineno
+            continue
+
+        if skv is not None and skv[0] == "run":
+            if _is_block_scalar_header(line_body):
+                block_scalar_parent_indent = key_indent
+                block_scalar_is_run = True
+                block_scalar_start_line = lineno
+                block_scalar_buf = []
+            else:
+                plain_run_indent = key_indent
+                plain_run_line = lineno
+                plain_run_buf = [_unquote_yaml_scalar(skv[1])]
             continue
 
         if skv is not None and skv[0] == "with":
             if not skv[1]:
                 step_in_with = True
                 step_with_indent = key_indent
+                step_with_child_indent = None
             elif skv[1].startswith("{") and skv[1].endswith("}"):
                 w_entries, w_bal = _split_flow_items(skv[1][1:-1])
                 if not w_bal:
@@ -585,13 +813,23 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
                 else:
                     for we in w_entries:
                         wkv = _split_yaml_kv(we)
-                        if wkv and wkv[0] == "persist-credentials" and _unquote_yaml_scalar(wkv[1]).lower() == "false":
-                            step_persist_credentials_false = True
+                        if wkv:
+                            if wkv[0] in step_with_seen_keys:
+                                errors.append(f"{label}:{lineno}: duplicate 'with' key '{wkv[0]}'")
+                            step_with_seen_keys.add(wkv[0])
+                            if wkv[0] == "persist-credentials":
+                                step_persist_credentials_false = _unquote_yaml_scalar(wkv[1]).lower() == "false"
+                            elif wkv[0] == "script":
+                                _scan_run_expressions(_unquote_yaml_scalar(wkv[1]), label, lineno, errors)
+            else:
+                errors.append(f"{label}:{lineno}: unsupported or multiline flow-style 'with:' value '{skv[1]}'")
             continue
 
         if _is_block_scalar_header(line_body):
             block_scalar_parent_indent = key_indent
 
+    _flush_block_scalar()
+    _flush_plain_run()
     _finalize_job()
 
     if not has_top_permissions:
@@ -602,6 +840,28 @@ def _parse_workflow(text: str, label: str) -> tuple[set[str], list[str]]:
         errors.append(f"{label}: no jobs discovered")
 
     return job_contexts, errors
+
+
+def _workflow_has_pr_trigger(text: str) -> bool:
+    """Return True if workflow triggers on pull_request."""
+    in_on = False
+    for raw_line in text.splitlines():
+        code, _ = _split_yaml_comment(raw_line)
+        stripped = code.strip()
+        if not stripped:
+            continue
+        indent = len(code) - len(code.lstrip(" "))
+        if indent == 0:
+            in_on = False
+            kv = _split_yaml_kv(stripped)
+            if kv is not None and kv[0] == "on":
+                if not kv[1]:
+                    in_on = True
+                elif re.search(r"\bpull_request\b", kv[1]):
+                    return True
+        elif in_on and re.match(r"^(?:-\s*)?['\"]?pull_request['\"]?(?:\s*:|$)", stripped):
+            return True
+    return False
 
 
 def check_workflows(root: Path) -> tuple[set[str], list[str]]:
@@ -615,7 +875,7 @@ def check_workflows(root: Path) -> tuple[set[str], list[str]]:
     if not files:
         return set(), [".github/workflows: no workflow files found"]
 
-    all_contexts: set[str] = set()
+    pr_contexts: set[str] = set()
     errors: list[str] = []
     for wf in files:
         label = f".github/workflows/{wf.name}"
@@ -624,9 +884,10 @@ def check_workflows(root: Path) -> tuple[set[str], list[str]]:
             errors.append(err or f"{label}: unreadable")
             continue
         contexts, wf_errs = _parse_workflow(text, label)
-        all_contexts |= contexts
+        if _workflow_has_pr_trigger(text):
+            pr_contexts |= contexts
         errors.extend(wf_errs)
-    return all_contexts, errors
+    return pr_contexts, errors
 
 
 def check_rulesets(root: Path, workflow_contexts: set[str], require_rulesets: bool = True) -> list[str]:
@@ -649,7 +910,7 @@ def check_rulesets(root: Path, workflow_contexts: set[str], require_rulesets: bo
             continue
         _scan_leaks(text, label, errors)
         try:
-            data: Any = json.loads(text)
+            data: Any = _load_json_no_dup_keys(text)
         except ValueError as exc:
             errors.append(f"{label}: invalid JSON ({exc})")
             continue
@@ -661,13 +922,14 @@ def check_rulesets(root: Path, workflow_contexts: set[str], require_rulesets: bo
         if not isinstance(name, str) or not name.strip():
             errors.append(f"{label}: 'name' must be a non-empty string")
         target = data.get("target")
-        if target not in ALLOWED_RULESET_TARGETS:
-            errors.append(f"{label}: 'target' must be one of {sorted(ALLOWED_RULESET_TARGETS)}, got {target!r}")
+        if target != "branch":
+            errors.append(f"{label}: 'target' must be 'branch', got {target!r}")
         enforcement = data.get("enforcement")
-        if enforcement not in ALLOWED_RULESET_ENFORCEMENTS:
-            errors.append(
-                f"{label}: 'enforcement' must be one of {sorted(ALLOWED_RULESET_ENFORCEMENTS)}, got {enforcement!r}"
-            )
+        if enforcement != "active":
+            errors.append(f"{label}: 'enforcement' must be 'active', got {enforcement!r}")
+        bypass = data.get("bypass_actors")
+        if bypass not in (None, []):
+            errors.append(f"{label}: 'bypass_actors' must be absent or empty, got {bypass!r}")
 
         conditions = data.get("conditions")
         ref_name = conditions.get("ref_name") if isinstance(conditions, dict) else None
@@ -678,14 +940,21 @@ def check_rulesets(root: Path, workflow_contexts: set[str], require_rulesets: bo
             exc = ref_name.get("exclude")
             if not isinstance(inc, list) or not inc or not all(isinstance(x, str) and x.strip() for x in inc):
                 errors.append(f"{label}: 'conditions.ref_name.include' must be a non-empty list of strings")
+            elif not ({"refs/heads/main", "~DEFAULT_BRANCH"} & set(inc)):
+                errors.append(
+                    f"{label}: 'conditions.ref_name.include' must protect default branch ('refs/heads/main' or '~DEFAULT_BRANCH')"
+                )
             if not isinstance(exc, list) or not all(isinstance(x, str) for x in exc):
                 errors.append(f"{label}: 'conditions.ref_name.exclude' must be a list of strings")
+            elif any(pat in FORBIDDEN_MAIN_EXCLUDES or fnmatch.fnmatchcase("refs/heads/main", pat) for pat in exc):
+                errors.append(f"{label}: 'conditions.ref_name.exclude' must not exempt default branch ({exc!r})")
 
         rules = data.get("rules")
         if not isinstance(rules, list) or not rules:
             errors.append(f"{label}: 'rules' must be a non-empty list")
             continue
 
+        seen_rule_types: set[str] = set()
         for idx, rule in enumerate(rules):
             if not isinstance(rule, dict):
                 errors.append(f"{label}: rules[{idx}] must be an object")
@@ -694,7 +963,23 @@ def check_rulesets(root: Path, workflow_contexts: set[str], require_rulesets: bo
             if not isinstance(rtype, str) or rtype not in ALLOWED_RULE_TYPES:
                 errors.append(f"{label}: rules[{idx}].type invalid ({rtype!r})")
                 continue
-            if rtype == "required_status_checks":
+            if rtype in seen_rule_types:
+                errors.append(f"{label}: duplicate rule type '{rtype}'")
+            seen_rule_types.add(rtype)
+            if rtype == "pull_request":
+                params = rule.get("parameters")
+                if not isinstance(params, dict):
+                    errors.append(f"{label}: rules[{idx}].parameters must be an object")
+                else:
+                    if params.get("allowed_merge_methods") != ["merge"]:
+                        errors.append(
+                            f"{label}: rules[{idx}].parameters.allowed_merge_methods must be ['merge'] (--merge only), got {params.get('allowed_merge_methods')!r}"
+                        )
+                    if params.get("required_review_thread_resolution") is not True:
+                        errors.append(
+                            f"{label}: rules[{idx}].parameters.required_review_thread_resolution must be true"
+                        )
+            elif rtype == "required_status_checks":
                 params = rule.get("parameters")
                 if not isinstance(params, dict):
                     errors.append(f"{label}: rules[{idx}].parameters must be an object")
@@ -718,7 +1003,7 @@ def check_rulesets(root: Path, workflow_contexts: set[str], require_rulesets: bo
                         errors.append(
                             f"{label}: rules[{idx}].required_status_checks[{cidx}].context must be a non-empty string"
                         )
-                    elif workflow_contexts and ctx not in workflow_contexts:
+                    elif (require_rulesets or workflow_contexts) and ctx not in workflow_contexts:
                         errors.append(
                             f"{label}: rules[{idx}].required_status_checks[{cidx}].context '{ctx}' not found in workflow jobs {sorted(workflow_contexts)}"
                         )
@@ -728,6 +1013,179 @@ def check_rulesets(root: Path, workflow_contexts: set[str], require_rulesets: bo
                             errors.append(
                                 f"{label}: rules[{idx}].required_status_checks[{cidx}].integration_id must be a positive integer"
                             )
+
+        for req_rtype in ("deletion", "non_fast_forward", "required_signatures", "pull_request", "required_status_checks"):
+            if req_rtype not in seen_rule_types:
+                errors.append(f"{label}: missing required AutomatestHQ parity rule '{req_rtype}'")
+    return errors
+
+
+def check_dependabot(root: Path) -> list[str]:
+    """Validate .github/dependabot.yml monitors github-actions weekly."""
+    dep_path = root / DEPENDABOT_PATH
+    text, err = _read_contained_text(dep_path, root, DEPENDABOT_PATH)
+    if err or text is None:
+        return [err or f"{DEPENDABOT_PATH}: missing required file"]
+
+    errors: list[str] = []
+    _scan_leaks(text, DEPENDABOT_PATH, errors)
+
+    version_val: str | None = None
+    seen_updates = False
+    in_updates = False
+    item_indent: int | None = None
+    updates: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    in_schedule = False
+    sched_indent = -1
+    sched_child_indent: int | None = None
+    in_submap = False
+    submap_indent = -1
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        lead = raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]
+        if "\t" in lead:
+            errors.append(f"{DEPENDABOT_PATH}:{lineno}: tab indentation is invalid in YAML")
+            continue
+        code, _ = _split_yaml_comment(raw_line)
+        stripped = code.strip()
+        if not stripped:
+            continue
+        if _has_unbalanced_yaml_quotes(stripped):
+            errors.append(f"{DEPENDABOT_PATH}:{lineno}: unbalanced quotes in YAML line")
+            continue
+        indent = len(code) - len(code.lstrip(" "))
+
+        if indent == 0:
+            in_updates = False
+            in_schedule = False
+            sched_child_indent = None
+            in_submap = False
+            if cur is not None:
+                updates.append(cur)
+                cur = None
+            kv = _split_yaml_kv(stripped)
+            if kv is None:
+                errors.append(f"{DEPENDABOT_PATH}:{lineno}: invalid top-level YAML syntax '{stripped}'")
+                continue
+            k, rhs = kv
+            if k == "version":
+                if version_val is not None:
+                    errors.append(f"{DEPENDABOT_PATH}:{lineno}: duplicate top-level key 'version'")
+                version_val = rhs.strip()
+            elif k == "updates":
+                if seen_updates:
+                    errors.append(f"{DEPENDABOT_PATH}:{lineno}: duplicate top-level key 'updates'")
+                seen_updates = True
+                if rhs:
+                    errors.append(f"{DEPENDABOT_PATH}:{lineno}: 'updates' must be a YAML block sequence")
+                else:
+                    in_updates = True
+            else:
+                errors.append(f"{DEPENDABOT_PATH}:{lineno}: unexpected top-level key '{k}'")
+            continue
+
+        if not in_updates:
+            errors.append(f"{DEPENDABOT_PATH}:{lineno}: unexpected indented content outside 'updates'")
+            continue
+
+        if in_submap and indent > submap_indent:
+            continue
+        if in_submap and indent <= submap_indent:
+            in_submap = False
+
+        if stripped.startswith("- ") or stripped == "-":
+            if item_indent is None:
+                item_indent = indent
+            elif indent != item_indent:
+                errors.append(f"{DEPENDABOT_PATH}:{lineno}: inconsistent sequence indentation in 'updates'")
+                continue
+            if cur is not None:
+                updates.append(cur)
+            cur = {"schedule": {}, "_seen_keys": set(), "_seen_sched_keys": set()}
+            in_schedule = False
+            sched_child_indent = None
+            in_submap = False
+            body = stripped[1:].strip()
+            if not body:
+                continue
+            key_indent = indent + (len(stripped) - len(body))
+        else:
+            if cur is None or (item_indent is not None and indent <= item_indent):
+                errors.append(f"{DEPENDABOT_PATH}:{lineno}: invalid indentation in 'updates' item")
+                continue
+            body = stripped
+            key_indent = indent
+
+        if in_schedule and key_indent <= sched_indent:
+            in_schedule = False
+            sched_child_indent = None
+
+        kv = _split_yaml_kv(body)
+        if kv is None:
+            errors.append(f"{DEPENDABOT_PATH}:{lineno}: invalid mapping line '{body}'")
+            continue
+        k, rhs = kv[0], _unquote_yaml_scalar(kv[1])
+
+        if in_schedule:
+            if sched_child_indent is None:
+                sched_child_indent = key_indent
+            if key_indent != sched_child_indent:
+                errors.append(f"{DEPENDABOT_PATH}:{lineno}: unexpected nested indentation inside 'schedule'")
+                continue
+            if not kv[1]:
+                errors.append(f"{DEPENDABOT_PATH}:{lineno}: nested mapping '{k}' inside 'schedule' is invalid")
+                in_submap = True
+                submap_indent = key_indent
+                continue
+            if k in cur["_seen_sched_keys"]:
+                errors.append(f"{DEPENDABOT_PATH}:{lineno}: duplicate schedule key '{k}'")
+            cur["_seen_sched_keys"].add(k)
+            cur["schedule"][k] = rhs
+            continue
+
+        if k in cur["_seen_keys"]:
+            errors.append(f"{DEPENDABOT_PATH}:{lineno}: duplicate updates entry key '{k}'")
+        cur["_seen_keys"].add(k)
+
+        if k == "schedule":
+            if kv[1]:
+                errors.append(f"{DEPENDABOT_PATH}:{lineno}: 'schedule' must be a YAML mapping")
+            else:
+                in_schedule = True
+                sched_indent = key_indent
+                sched_child_indent = None
+        elif not kv[1]:
+            in_submap = True
+            submap_indent = key_indent
+        else:
+            if k == "open-pull-requests-limit":
+                if not (rhs.isascii() and rhs.isdigit() and int(rhs) > 0):
+                    errors.append(
+                        f"{DEPENDABOT_PATH}:{lineno}: 'open-pull-requests-limit' must be a positive integer, got {rhs!r}"
+                    )
+            cur[k] = rhs
+
+    if cur is not None:
+        updates.append(cur)
+
+    if version_val != "2":
+        errors.append(f"{DEPENDABOT_PATH}: 'version' must be 2, got {version_val!r}")
+    if not updates:
+        errors.append(f"{DEPENDABOT_PATH}: 'updates' must declare at least one package ecosystem")
+        return errors
+
+    has_gh_actions_weekly = False
+    for upd in updates:
+        eco = upd.get("package-ecosystem")
+        directory = upd.get("directory")
+        interval = upd.get("schedule", {}).get("interval") if isinstance(upd.get("schedule"), dict) else None
+        if eco == "github-actions" and directory == "/" and interval == "weekly":
+            has_gh_actions_weekly = True
+    if not has_gh_actions_weekly:
+        errors.append(
+            f"{DEPENDABOT_PATH}: must configure package-ecosystem 'github-actions' at directory '/' with schedule.interval 'weekly'"
+        )
     return errors
 
 
@@ -1000,23 +1458,39 @@ def _validate_markdown_doc(
         if m_ref:
             _check_link_target(m_ref.group(1), doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
 
-        for lm in MD_LINK_OR_IMG_RE.finditer(line_no_code):
+        # Extract Markdown images first and replace with placeholder so nested [![alt](img)](url) exposes outer link.
+        work_line = line_no_code
+        while True:
+            found_img = False
+
+            def _cap_img(match: re.Match[str]) -> str:
+                nonlocal found_img
+                found_img = True
+                _check_link_target(match.group(1), doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
+                return "img"
+
+            work_line = MD_IMG_RE.sub(_cap_img, work_line)
+            if not found_img:
+                break
+
+        for lm in MD_LINK_RE.finditer(work_line):
             _check_link_target(lm.group(2), doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
 
         for am in MD_AUTOLINK_RE.finditer(line_no_code):
             _check_link_target(am.group(1), doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
 
-        if "<" in line_no_code:
-            hp = _HtmlLinkExtractor()
-            hp.feed(line_no_code)
-            hp.close()
-            for ht in hp.targets:
-                _check_link_target(ht, doc_path, root, f"{label}:{lineno}", errors, extracted_targets)
-
     if fence_char:
         errors.append(f"{label}: unclosed Markdown fenced code block")
 
-    _scan_legacy_brand_names("\n".join(prose_lines), label, errors)
+    full_prose = "\n".join(prose_lines)
+    if "<" in full_prose:
+        hp = _HtmlLinkExtractor()
+        hp.feed(full_prose)
+        hp.close()
+        for ht in hp.targets:
+            _check_link_target(ht, doc_path, root, label, errors, extracted_targets)
+
+    _scan_legacy_brand_names(full_prose, label, errors)
     return errors, extracted_targets
 
 
@@ -1260,7 +1734,7 @@ def _validate_issue_form(text: str, form_path: Path, root: Path, label: str) -> 
                 body_line = stripped[1:].strip()
                 if not body_line:
                     continue
-                key_indent = indent + 2
+                key_indent = indent + (len(stripped) - len(body_line))
             elif in_options and indent > opt_indent:
                 _flush_option_map()
                 opt_raw = stripped[1:].strip()
@@ -1534,10 +2008,11 @@ def check_community_health(root: Path, required_files: tuple[str, ...] = REQUIRE
 def check_repo(root: Path) -> list[str]:
     root = root.resolve()
     workflow_contexts, wf_errs = check_workflows(root)
+    dep_errs = check_dependabot(root)
     rs_errs = check_rulesets(root, workflow_contexts, require_rulesets=True)
     ch_errs = check_community_health(root)
     tpl_errs = check_issue_templates(root)
-    return wf_errs + rs_errs + ch_errs + tpl_errs
+    return wf_errs + dep_errs + rs_errs + ch_errs + tpl_errs
 
 
 def main() -> int:
