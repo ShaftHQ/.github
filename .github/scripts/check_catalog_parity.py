@@ -10,11 +10,12 @@ import sys
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 CATALOG_SCHEMA = "automatest/org-product-catalog/v1"
 EXPECTED_CALIBER_BADGE_COLORS = frozenset({"#005596", "#00335C"})
 EXPECTED_CALIBER_LABEL_COLOR = "#0F172A"
+FORBIDDEN_MAIN_EXCLUDES = frozenset({"refs/heads/main", "~DEFAULT_BRANCH", "refs/heads/*", "*", "~ALL"})
 
 CANONICAL_PRODUCTS: dict[str, dict[str, Any]] = {
     "shaft": {
@@ -86,8 +87,11 @@ FORBIDDEN_LEGACY_NAMES = (
     "ChaosHub",
 )
 
-_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)\s]+)\)")
+_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
+_MD_IMG_RE = re.compile(r"!\[[^\]]*\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
+_MD_AUTOLINK_RE = re.compile(r"<((?:https?|mailto):[^>\s]+)>", re.IGNORECASE)
 _TABLE_BOLD_NAME_RE = re.compile(r"\*\*([^*]+)\*\*")
+_TABLE_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 _HEX6_RE = re.compile(r"^#[0-9A-F]{6}$")
 _RAW_URL_RE = re.compile(r"https?://[^\s)>'\"]+", re.IGNORECASE)
 
@@ -117,14 +121,83 @@ def _read_contained_text(path: Path, root: Path, label: str) -> tuple[str | None
         return None, f"{label}: unreadable UTF-8 ({exc})"
 
 
-def _strip_html_comments(text: str) -> str:
-    return re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+def _load_json_no_dup_keys(text: str) -> Any:
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+
+    return json.loads(text, object_pairs_hook=_hook)
 
 
-def _parse_active_products_table(readme_text: str) -> tuple[list[tuple[str, str, str]], list[str]]:
+def _strip_html_comments(text: str) -> tuple[str, bool]:
+    out: list[str] = []
+    pos = 0
+    unclosed = False
+    while True:
+        start = text.find("<!--", pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        body_start = start + 4
+        if text[body_start:].startswith(">"):
+            pos = body_start + 1
+            continue
+        if text[body_start:].startswith("->"):
+            pos = body_start + 2
+            continue
+        end_std = text.find("-->", body_start)
+        end_bang = text.find("--!>", body_start)
+        if end_std == -1 and end_bang == -1:
+            unclosed = True
+            break
+        if end_std != -1 and (end_bang == -1 or end_std < end_bang):
+            pos = end_std + 3
+        else:
+            pos = end_bang + 4
+    return "".join(out), unclosed
+
+
+def _extract_md_target(raw: str) -> str:
+    s = raw.strip()
+    if s.startswith("<") and ">" in s:
+        return s[1 : s.find(">")].strip()
+    m = re.match(r'^(\S+)\s+(?:"[^"]*"|\'[^\']*\')$', s)
+    return m.group(1) if m else s
+
+
+def _split_table_row(row_line: str) -> list[str]:
+    inner = row_line.strip()
+    if inner.startswith("|"):
+        inner = inner[1:]
+    if inner.endswith("|") and not inner.endswith(r"\|"):
+        inner = inner[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        if inner[i] == "\\" and i + 1 < n and inner[i + 1] == "|":
+            buf.append("|")
+            i += 2
+            continue
+        if inner[i] == "|":
+            cells.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(inner[i])
+        i += 1
+    cells.append("".join(buf).strip())
+    return cells
+
+
+def _parse_active_products_table(cleaned_readme: str) -> tuple[list[tuple[str, str, str]], list[str]]:
     """Parse rows of '## Active Repositories & Unified Documentation' table in profile/README.md."""
-    cleaned = _strip_html_comments(readme_text)
-    lines = cleaned.splitlines()
+    lines = cleaned_readme.splitlines()
     heading_idx = -1
     for i, line in enumerate(lines):
         if line.strip() == "## Active Repositories & Unified Documentation":
@@ -148,10 +221,14 @@ def _parse_active_products_table(readme_text: str) -> tuple[list[tuple[str, str,
     if len(table_lines) < 3:
         return [], ["profile/README.md: Active Repositories table is missing header, separator, or data rows"]
 
+    sep_cells = _split_table_row(table_lines[1])
+    if len(sep_cells) != 3 or not all(_TABLE_SEP_CELL_RE.match(c) for c in sep_cells):
+        return [], ["profile/README.md: Active Repositories table separator row is malformed"]
+
     rows: list[tuple[str, str, str]] = []
     errors: list[str] = []
     for r_idx, row_line in enumerate(table_lines[2:], start=1):
-        cells = [c.strip() for c in row_line.strip("|").split("|")]
+        cells = _split_table_row(row_line)
         if len(cells) != 3:
             errors.append(f"profile/README.md: table row {r_idx} has {len(cells)} columns (expected 3)")
             continue
@@ -159,19 +236,39 @@ def _parse_active_products_table(readme_text: str) -> tuple[list[tuple[str, str,
     return rows, errors
 
 
-class _ImgExtractor(HTMLParser):
+class _HtmlExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.img_srcs: list[str] = []
+        self.hrefs: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() == "img":
-            for k, v in attrs:
-                if k.lower() == "src" and v:
-                    self.img_srcs.append(v.strip())
+        t = tag.lower()
+        for k, v in attrs:
+            kl = k.lower()
+            if not v or not v.strip():
+                continue
+            if t == "img" and kl == "src":
+                self.img_srcs.append(v.strip())
+            elif t == "a" and kl == "href":
+                self.hrefs.append(v.strip())
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.handle_starttag(tag, attrs)
+
+
+def _extract_cell_links(cell: str) -> set[str]:
+    urls: set[str] = set()
+    for _, raw in _MD_LINK_RE.findall(cell):
+        urls.add(_extract_md_target(raw))
+    for raw in _MD_AUTOLINK_RE.findall(cell):
+        urls.add(raw.strip())
+    if "<" in cell:
+        hp = _HtmlExtractor()
+        hp.feed(cell)
+        hp.close()
+        urls.update(hp.hrefs)
+    return urls
 
 
 def _check_catalog_schema(catalog: Any, label: str) -> list[str]:
@@ -250,7 +347,6 @@ def _check_catalog_schema(catalog: Any, label: str) -> list[str]:
         return errors
 
     seen_ids: set[str] = set()
-    seen_names: set[str] = set()
     for idx, prod in enumerate(products):
         if not isinstance(prod, dict):
             errors.append(f"{label}: products[{idx}] must be an object")
@@ -272,9 +368,6 @@ def _check_catalog_schema(catalog: Any, label: str) -> list[str]:
         extra_keys = set(prod.keys()) - (set(expected.keys()) | {"id"})
         if extra_keys:
             errors.append(f"{label}: products[{pid}] has unexpected keys {sorted(extra_keys)}")
-        name = prod.get("name")
-        if isinstance(name, str):
-            seen_names.add(name)
 
     missing_ids = sorted(set(CANONICAL_PRODUCTS.keys()) - seen_ids)
     for mid in missing_ids:
@@ -285,7 +378,11 @@ def _check_catalog_schema(catalog: Any, label: str) -> list[str]:
 
 def _check_readme_catalog_alignment(catalog: dict[str, Any], readme_text: str, root: Path) -> list[str]:
     errors: list[str] = []
-    prose = _RAW_URL_RE.sub("", html.unescape(_strip_html_comments(readme_text)))
+    cleaned_readme, unclosed = _strip_html_comments(readme_text)
+    if unclosed:
+        errors.append("profile/README.md: unclosed HTML comment")
+
+    prose = _RAW_URL_RE.sub("", html.unescape(cleaned_readme))
     for bad in FORBIDDEN_LEGACY_NAMES:
         if bad.casefold() == "automa-test":
             if "automa-test" in prose.casefold():
@@ -293,10 +390,12 @@ def _check_readme_catalog_alignment(catalog: dict[str, Any], readme_text: str, r
         elif bad in prose:
             errors.append(f"profile/README.md: contains legacy PascalCase brand {bad!r}")
 
-    # Verify Caliber v2.1 dual-theme lockups and badge colors align with catalog.json.
-    hp = _ImgExtractor()
-    hp.feed(_strip_html_comments(readme_text))
+    hp = _HtmlExtractor()
+    hp.feed(cleaned_readme)
     hp.close()
+    all_img_srcs = list(hp.img_srcs)
+    for raw_img in _MD_IMG_RE.findall(cleaned_readme):
+        all_img_srcs.append(_extract_md_target(raw_img))
 
     cal = catalog.get("caliber", {})
     lockups = cal.get("dualThemeLockups", {}) if isinstance(cal, dict) else {}
@@ -317,19 +416,30 @@ def _check_readme_catalog_alignment(catalog: dict[str, Any], readme_text: str, r
     allowed_badge_hexes = {c.lstrip("#").upper() for c in cal.get("badgeColors", []) if isinstance(c, str)}
     expected_label_hex = str(cal.get("badgeLabelColor", "")).lstrip("#").upper()
     badge_count = 0
-    for src in hp.img_srcs:
-        sp = urlsplit(src)
-        if (sp.hostname or "").lower() == "img.shields.io":
+    for src in all_img_srcs:
+        try:
+            sp = urlsplit(src)
+        except ValueError:
+            errors.append(f"profile/README.md: malformed image URL {src!r}")
+            continue
+        host = (sp.hostname or "").rstrip(".").lower()
+        if host == "img.shields.io":
             badge_count += 1
-            seg = sp.path.rstrip("/").rsplit("/", 1)[-1]
-            # Standard shields /badge/<label>-<message>-<color>
-            color_tok = seg.rsplit("-", 1)[-1].split(".", 1)[0].upper()
+            seg = unquote(sp.path.rstrip("/").rsplit("/", 1)[-1])
+            color_tok = seg.rsplit("-", 1)[-1].split(".", 1)[0].lstrip("#").upper()
             if color_tok not in allowed_badge_hexes:
                 errors.append(
                     f"profile/README.md: shields badge color {color_tok!r} not in catalog badgeColors {sorted(allowed_badge_hexes)}"
                 )
             qs = parse_qs(sp.query)
-            label_colors = [v.lstrip("#").upper() for v in qs.get("labelColor", [])]
+            for override_param in ("color", "colorB"):
+                for ov in qs.get(override_param, []):
+                    norm_ov = ov.lstrip("#").upper()
+                    if norm_ov not in allowed_badge_hexes:
+                        errors.append(
+                            f"profile/README.md: shields badge {override_param}={ov!r} not in catalog badgeColors {sorted(allowed_badge_hexes)}"
+                        )
+            label_colors = [v.lstrip("#").upper() for v in qs.get("labelColor", []) + qs.get("colorA", [])]
             if label_colors != [expected_label_hex]:
                 errors.append(
                     f"profile/README.md: shields badge labelColor {label_colors!r} != catalog {expected_label_hex!r}"
@@ -337,18 +447,17 @@ def _check_readme_catalog_alignment(catalog: dict[str, Any], readme_text: str, r
     if badge_count == 0:
         errors.append("profile/README.md: no Caliber v2.1 img.shields.io badges found")
 
-    # Verify redirect guarantee matches catalog.json.
     red = catalog.get("redirects", {})
     if isinstance(red, dict):
         legacy_origin = str(red.get("docsLegacyOrigin", "")).rstrip("/")
         canon_origin = str(red.get("docsCanonicalOrigin", ""))
-        if legacy_origin and legacy_origin not in readme_text:
+        all_readme_links = _extract_cell_links(cleaned_readme)
+        if legacy_origin and not re.search(rf"{re.escape(legacy_origin)}(?:/\*?|(?![A-Za-z0-9.-]))", cleaned_readme):
             errors.append(f"profile/README.md: missing legacy redirect origin {legacy_origin!r}")
-        if canon_origin and canon_origin not in readme_text:
-            errors.append(f"profile/README.md: missing canonical redirect target {canon_origin!r}")
+        if canon_origin and canon_origin not in all_readme_links:
+            errors.append(f"profile/README.md: missing canonical redirect target link {canon_origin!r}")
 
-    # Verify 1-to-1 row parity between Active Repositories table and catalog.json products.
-    rows, table_errs = _parse_active_products_table(readme_text)
+    rows, table_errs = _parse_active_products_table(cleaned_readme)
     errors.extend(table_errs)
     if not rows:
         return errors
@@ -374,8 +483,8 @@ def _check_readme_catalog_alignment(catalog: dict[str, Any], readme_text: str, r
             continue
 
         prod = by_name[pname]
-        repo_links = {url for _, url in _MD_LINK_RE.findall(col_repo)}
-        docs_links = {url for _, url in _MD_LINK_RE.findall(col_docs)}
+        repo_links = _extract_cell_links(col_repo)
+        docs_links = _extract_cell_links(col_docs)
 
         if prod.get("visibility") == "public":
             exp_repo_url = prod.get("repositoryUrl")
@@ -410,29 +519,53 @@ def _check_readme_catalog_alignment(catalog: dict[str, Any], readme_text: str, r
     return errors
 
 
-def _check_ruleset_parity(root: Path) -> list[str]:
-    rs_path = root / ".github" / "rulesets" / "main-brand-assets.json"
-    label = ".github/rulesets/main-brand-assets.json"
+def _check_single_ruleset_parity(rs_path: Path, root: Path) -> list[str]:
+    label = f".github/rulesets/{rs_path.name}"
     text, err = _read_contained_text(rs_path, root, label)
     if err or text is None:
         return [err or f"{label}: missing"]
     try:
-        data: Any = json.loads(text)
+        data: Any = _load_json_no_dup_keys(text)
     except ValueError as exc:
         return [f"{label}: invalid JSON ({exc})"]
     if not isinstance(data, dict):
         return [f"{label}: root must be a JSON object"]
 
     errors: list[str] = []
-    inc = data.get("conditions", {}).get("ref_name", {}).get("include", [])
+    if data.get("target") != "branch":
+        errors.append(f"{label}: target must be 'branch', got {data.get('target')!r}")
+    if data.get("enforcement") != "active":
+        errors.append(f"{label}: enforcement must be 'active', got {data.get('enforcement')!r}")
+
+    bypass = data.get("bypass_actors")
+    if bypass not in (None, []):
+        errors.append(f"{label}: bypass_actors must be absent or empty, got {bypass!r}")
+
+    ref_name = data.get("conditions", {}).get("ref_name", {}) if isinstance(data.get("conditions"), dict) else {}
+    inc = ref_name.get("include", []) if isinstance(ref_name, dict) else []
+    exc = ref_name.get("exclude", []) if isinstance(ref_name, dict) else []
     if not isinstance(inc, list) or not ({"refs/heads/main", "~DEFAULT_BRANCH"} & set(inc)):
         errors.append(f"{label}: ruleset must protect default branch ('refs/heads/main' or '~DEFAULT_BRANCH')")
+    if isinstance(exc, list) and (FORBIDDEN_MAIN_EXCLUDES & set(exc)):
+        errors.append(f"{label}: ruleset exclude must not exempt default branch ({exc!r})")
 
     rules = data.get("rules")
     if not isinstance(rules, list):
         return errors + [f"{label}: rules must be a list"]
 
-    by_type = {r.get("type"): r for r in rules if isinstance(r, dict) and isinstance(r.get("type"), str)}
+    seen_types: set[str] = set()
+    by_type: dict[str, dict[str, Any]] = {}
+    for idx, r in enumerate(rules):
+        if not isinstance(r, dict) or not isinstance(r.get("type"), str):
+            errors.append(f"{label}: rules[{idx}] must be an object with string 'type'")
+            continue
+        rtype = r["type"]
+        if rtype in seen_types:
+            errors.append(f"{label}: duplicate rule type {rtype!r}")
+            continue
+        seen_types.add(rtype)
+        by_type[rtype] = r
+
     for req_rule in ("deletion", "non_fast_forward", "required_signatures", "pull_request", "required_status_checks"):
         if req_rule not in by_type:
             errors.append(f"{label}: missing AutomatestHQ parity rule {req_rule!r}")
@@ -461,6 +594,21 @@ def _check_ruleset_parity(root: Path) -> list[str]:
     return errors
 
 
+def _check_ruleset_parity(root: Path) -> list[str]:
+    rs_dir = root / ".github" / "rulesets"
+    if _has_parent_symlink(rs_dir, root) or not rs_dir.is_dir():
+        return [".github/rulesets: missing or symlink directory"]
+    json_files = sorted(p for p in rs_dir.iterdir() if p.suffix.lower() == ".json" or p.is_symlink())
+    if not json_files:
+        return [".github/rulesets: no *.json ruleset definitions found"]
+    errors: list[str] = []
+    if not any(p.name == "main-brand-assets.json" for p in json_files):
+        errors.append(".github/rulesets/main-brand-assets.json: missing required canonical ruleset")
+    for rs_path in json_files:
+        errors.extend(_check_single_ruleset_parity(rs_path, root))
+    return errors
+
+
 def check_repo(root: Path) -> list[str]:
     root = root.resolve()
     errors: list[str] = []
@@ -469,7 +617,7 @@ def check_repo(root: Path) -> list[str]:
     if cat_err or catalog_text is None:
         return [cat_err or "profile/catalog.json: missing"]
     try:
-        catalog: Any = json.loads(catalog_text)
+        catalog: Any = _load_json_no_dup_keys(catalog_text)
     except ValueError as exc:
         return [f"profile/catalog.json: invalid JSON ({exc})"]
 

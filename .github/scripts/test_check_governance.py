@@ -430,6 +430,92 @@ jobs:
             self.assertTrue(any("required_signatures" in e for e in errs), errs)
             self.assertTrue(any("deletion" in e for e in errs), errs)
 
+    def test_adv_r1_regressions_workflow_dependabot_and_ruleset_bypasses(self) -> None:
+        # Multiline plain run:, quote-aware '}}' bypass, toJSON(github), flow job, duplicate uses, docker tag, pull_request_target, with.script
+        wf_bypasses = """name: BypassSuite
+on:
+  pull_request_target:
+permissions: { contents: read }
+jobs:
+  real-job:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo ok &&
+          echo "${{ github.event.pull_request.title }}"
+      - run: echo "${{ format('{0}{1}', '}}', github.event.issue.title) }}"
+      - run: echo '${{ toJSON(github) }}'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - uses: docker://alpine:latest
+      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea
+        with:
+          script: |
+            console.log('${{ github.event.issue.title }}')
+  evil-flow: { runs-on: ubuntu-latest, steps: [{ uses: actions/checkout@v4 }] }
+"""
+        _, errs = mod._parse_workflow(wf_bypasses, "bypass.yml")
+        self.assertTrue(any("pull_request_target" in e for e in errs), errs)
+        self.assertGreaterEqual(len([e for e in errs if "unsafe shell interpolation" in e]), 4, errs)
+        self.assertTrue(any("duplicate step key 'uses'" in e for e in errs), errs)
+        self.assertTrue(any("persist-credentials: false" in e for e in errs), errs)
+        self.assertTrue(any("unpinned docker action" in e for e in errs), errs)
+        self.assertTrue(any("flow-style or inline job mapping" in e for e in errs), errs)
+
+        # Dependabot: duplicate updates, nested schedule.foo.interval, open-pull-requests-limit: 0; valid ignore list passes
+        with self._temp_repo() as root:
+            dep = root / ".github/dependabot.yml"
+            dep.write_text(
+                'version: 2\n'
+                'updates:\n'
+                '  - package-ecosystem: "github-actions"\n'
+                '    directory: "/"\n'
+                '    schedule:\n'
+                '      interval: "weekly"\n'
+                '    ignore:\n'
+                '      - dependency-name: "foo"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(mod.check_dependabot(root), [])
+
+            dep.write_text(
+                'version: 2\n'
+                'updates:\n'
+                '  - package-ecosystem: "github-actions"\n'
+                '    directory: "/"\n'
+                '    open-pull-requests-limit: 0\n'
+                '    schedule:\n'
+                '      foo:\n'
+                '        interval: "weekly"\n'
+                'updates:\n'
+                '  - package-ecosystem: "npm"\n'
+                '    directory: "/"\n'
+                '    schedule:\n'
+                '      interval: "daily"\n',
+                encoding="utf-8",
+            )
+            errs_dep = mod.check_dependabot(root)
+            self.assertTrue(any("duplicate top-level key 'updates'" in e for e in errs_dep), errs_dep)
+            self.assertTrue(any("nested mapping 'foo' inside 'schedule'" in e for e in errs_dep), errs_dep)
+            self.assertTrue(any("open-pull-requests-limit" in e for e in errs_dep), errs_dep)
+
+        # Ruleset: enforcement=disabled, exclude main, duplicate JSON keys, bypass_actors non-empty
+        with self._temp_repo() as root:
+            rs = root / ".github/rulesets/main-brand-assets.json"
+            data = json.loads(rs.read_text(encoding="utf-8"))
+            data["enforcement"] = "disabled"
+            data["conditions"]["ref_name"]["exclude"] = ["refs/heads/main"]
+            data["bypass_actors"] = [{"actor_id": 1}]
+            rs.write_text(json.dumps(data), encoding="utf-8")
+            errs_rs = mod.check_repo(root)
+            self.assertTrue(any("'enforcement' must be 'active'" in e for e in errs_rs), errs_rs)
+            self.assertTrue(any("exclude' must not exempt default branch" in e for e in errs_rs), errs_rs)
+            self.assertTrue(any("'bypass_actors'" in e for e in errs_rs), errs_rs)
+
+            rs.write_text('{"name": "a", "name": "b"}', encoding="utf-8")
+            errs_dup = mod.check_repo(root)
+            self.assertTrue(any("duplicate JSON key" in e for e in errs_dup), errs_dup)
+
 
 if __name__ == "__main__":
     unittest.main()

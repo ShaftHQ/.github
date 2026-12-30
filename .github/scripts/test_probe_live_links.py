@@ -269,6 +269,63 @@ class LiveLinkProbeTests(unittest.TestCase):
             self.assertIn("PROBE_OFFLINE_FAIL", fail_res.stderr)
             self.assertIn("SSRF_REJECT", fail_res.stderr)
 
+    def test_adv_r1_regressions_dns_nat64_html5_comment_multiline_and_svg_edges(self) -> None:
+        from unittest import mock
+
+        # NAT64, CGNAT, 6to4-private, Teredo-private IPv6/IPv4 rejection
+        for blocked in ("64:ff9b::127.0.0.1", "64:ff9b:1::10.0.0.1", "100.64.0.1", "198.18.0.1", "2002:7f00:0001::1"):
+            with self.subTest(blocked=blocked):
+                self.assertFalse(mod.is_ip_allowed(blocked, allow_loopback=False))
+
+        # Mocked DNS rebinding to private IP fails closed before connect
+        fake_addrinfo = [(2, 1, 6, "", ("169.254.169.254", 443))]
+        with mock.patch.object(mod.socket, "getaddrinfo", return_value=fake_addrinfo):
+            with self.assertRaises(mod.ProbeError) as ctx_dns:
+                mod.fetch_url("https://github.com/AutomatestHQ/shaft", mod.ProbeConfig())
+            self.assertIn("SSRF_REJECT", str(ctx_dns.exception))
+
+        # Malformed IPv6 URL raises ProbeError instead of unhandled ValueError
+        with self.assertRaises(mod.ProbeError):
+            mod.strip_fragment("https://[bad")
+
+        # HTML5 --!> comment bypass, multiline <a\n href>, protocol-relative, and Markdown image checks
+        for snippet in (
+            '<!-- hide --!><a href="https://evil.example/">x</a><!-- end -->',
+            '<a\n href="https://evil.example/multiline">x</a>',
+            '![rogue](https://evil.example/pic.png)',
+            '<a href="//evil.example/proto-rel">x</a>',
+        ):
+            with self.subTest(snippet=snippet), self._temp_repo() as root:
+                rd = root / "profile" / "README.md"
+                rd.write_text(rd.read_text(encoding="utf-8") + f"\n{snippet}\n", encoding="utf-8")
+                errs = mod.check_offline_contract(root)
+                self.assertTrue(any("SSRF_REJECT" in e for e in errs), errs)
+
+        # Backticked inline code URL does NOT cause false positive
+        with self._temp_repo() as root:
+            rd = root / "profile" / "README.md"
+            rd.write_text(rd.read_text(encoding="utf-8") + "\nExample: `[x](https://evil.example/)`\n", encoding="utf-8")
+            self.assertEqual(mod.check_offline_contract(root), [])
+
+        # SVG response edge cases: BOM passes; truncated / bad UTF-8 / wrong root / missing Location fail
+        ok_bom = mod.FetchResult("u", "u", 200, "image/svg+xml", b"\xef\xbb\xbf" + VALID_SVG, False)
+        self.assertEqual(mod.verify_svg_response("u", ok_bom), [])
+
+        bad_trunc = mod.FetchResult("u", "u", 200, "image/svg+xml", VALID_SVG, True)
+        self.assertTrue(any("SVG_SIZE" in e for e in mod.verify_svg_response("u", bad_trunc)))
+
+        bad_utf8 = mod.FetchResult("u", "u", 200, "image/svg+xml", b"\xff\xfe", False)
+        self.assertTrue(any("SVG_UTF8" in e for e in mod.verify_svg_response("u", bad_utf8)))
+
+        bad_root = mod.FetchResult("u", "u", 200, "image/svg+xml", b"<html/>", False)
+        self.assertTrue(any("SVG_ROOT" in e for e in mod.verify_svg_response("u", bad_root)))
+
+        routes = {"/no-loc": (301, {}, b"", 0.0)}
+        with self._mock_server(routes) as (base, _):
+            with self.assertRaises(mod.ProbeError) as ctx_noloc:
+                mod.fetch_url(f"{base}/no-loc", self._test_config())
+            self.assertIn("missing Location", str(ctx_noloc.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

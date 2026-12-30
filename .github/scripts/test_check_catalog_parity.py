@@ -122,6 +122,60 @@ class CatalogParityTests(unittest.TestCase):
             self.assertEqual(fail_res.returncode, 1, fail_res.stdout)
             self.assertIn("CATALOG_PARITY_FAIL", fail_res.stderr)
 
+    def test_adv_r1_regressions_badge_bypasses_html5_comment_table_and_ruleset_hardening(self) -> None:
+        # ?color= override, trailing dot host, %2D encoding, Markdown badge image, --!> comment bypass
+        badge_cases = (
+            '<img src="https://img.shields.io/badge/a-b-005596?labelColor=0F172A&color=FF0000" alt="bad">',
+            '<img src="https://img.shields.io./badge/a-b-FF0000?labelColor=0F172A" alt="bad">',
+            '<img src="https://img.shields.io/badge/a%2Db%2DFF0000?labelColor=0F172A" alt="bad">',
+            '![bad](https://img.shields.io/badge/a-b-FF0000?labelColor=0F172A)',
+            '<!-- hide --!><img src="https://img.shields.io/badge/a-b-FF0000?labelColor=0F172A"><!-- end -->',
+        )
+        for sn in badge_cases:
+            with self.subTest(sn=sn), self._temp_repo() as root:
+                rd = root / "profile" / "README.md"
+                rd.write_text(rd.read_text(encoding="utf-8") + f"\n{sn}\n", encoding="utf-8")
+                errs = mod.check_repo(root)
+                self.assertTrue(any("shields badge" in e for e in errs), errs)
+
+        # Extra HTML <a> link inside product table cell is caught
+        with self._temp_repo() as root:
+            rd = root / "profile" / "README.md"
+            rd.write_text(
+                rd.read_text(encoding="utf-8").replace(
+                    "[`AutomatestHQ/chaos-cut`](https://github.com/AutomatestHQ/chaos-cut)",
+                    '[`AutomatestHQ/chaos-cut`](https://github.com/AutomatestHQ/chaos-cut) <a href="https://evil.example/">x</a>',
+                ),
+                encoding="utf-8",
+            )
+            errs = mod.check_repo(root)
+            self.assertTrue(any("Chaos Cut" in e and "repo column links" in e for e in errs), errs)
+
+        # Ruleset: enforcement=disabled, exclude main, duplicate pull_request rule, duplicate JSON key
+        with self._temp_repo() as root:
+            rs = root / ".github/rulesets/main-brand-assets.json"
+            data = json.loads(rs.read_text(encoding="utf-8"))
+            data["enforcement"] = "disabled"
+            data["conditions"]["ref_name"]["exclude"] = ["refs/heads/main"]
+            data["rules"].insert(
+                0,
+                {
+                    "type": "pull_request",
+                    "parameters": {"allowed_merge_methods": ["squash"], "required_review_thread_resolution": False},
+                },
+            )
+            rs.write_text(json.dumps(data), encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("enforcement must be 'active'" in e for e in errs), errs)
+            self.assertTrue(any("exclude must not exempt default branch" in e for e in errs), errs)
+            self.assertTrue(any("duplicate rule type 'pull_request'" in e for e in errs), errs)
+
+        with self._temp_repo() as root:
+            cat = root / "profile" / "catalog.json"
+            cat.write_text('{"schema": "a", "schema": "b"}', encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("duplicate JSON key" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

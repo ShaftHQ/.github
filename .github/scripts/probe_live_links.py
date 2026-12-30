@@ -26,6 +26,7 @@ DEFAULT_ALLOWED_HOSTS: frozenset[str] = frozenset({
     "automatesthq.github.io",
     "www.automatest.org",
 })
+BADGE_ONLY_IMG_HOSTS: frozenset[str] = frozenset({"img.shields.io"})
 
 DEFAULT_REDIRECT_SOURCE = "https://shafthq.github.io/"
 DEFAULT_REDIRECT_TARGET = "https://docs.automatest.org/"
@@ -35,10 +36,18 @@ REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 SVG_ROOT_TAG = "{http://www.w3.org/2000/svg}svg"
 USER_AGENT = "ShaftHQ-Link-Probe/1.0 (+https://github.com/ShaftHQ/.github)"
 
-_MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
+_EXTRA_BLOCKED_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("100.64.0.0/10"),      # RFC 6598 CGNAT
+    ipaddress.ip_network("198.18.0.0/15"),      # RFC 2544 benchmarking
+    ipaddress.ip_network("64:ff9b::/96"),       # RFC 6052 well-known NAT64
+    ipaddress.ip_network("64:ff9b:1::/48"),     # RFC 8215 local-use NAT64
+)
+
+_MD_LINK_OR_IMG_RE = re.compile(r"(!?)\[[^\]]*\]\(((?:[^()\n]|\([^()\n]*\))*)\)")
 _MD_REF_DEF_RE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(\S+)")
-_MD_AUTOLINK_RE = re.compile(r"<(https?://[^>\s]+)>", re.IGNORECASE)
+_MD_AUTOLINK_RE = re.compile(r"<([A-Za-z][A-Za-z0-9+.-]*:[^>\s]+)>")
 _SVG_DOCTYPE_RE = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_DISALLOWED_SCHEME_RE = re.compile(r"^(?:javascript|vbscript|data|file|ftp):", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -102,8 +111,26 @@ def _read_contained_text(path: Path, root: Path, label: str) -> str:
         raise ProbeError(f"{label}: unreadable UTF-8 ({exc})") from exc
 
 
+def _load_json_no_dup_keys(text: str, label: str) -> Any:
+    def _hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+
+    try:
+        return json.loads(text, object_pairs_hook=_hook)
+    except ValueError as exc:
+        raise ProbeError(f"{label}: invalid JSON ({exc})") from exc
+
+
 def strip_fragment(url: str) -> str:
-    sp = urlsplit(url.strip())
+    try:
+        sp = urlsplit(url.strip())
+    except ValueError as exc:
+        raise ProbeError(f"SSRF_REJECT: malformed URL {url!r} ({exc})") from exc
     return urlunsplit((sp.scheme, sp.netloc, sp.path, sp.query, ""))
 
 
@@ -147,7 +174,6 @@ def validate_url(url: str, config: ProbeConfig) -> tuple[str, str, int, str]:
     if host not in config.allowed_hosts:
         raise ProbeError(f"SSRF_REJECT: host {host!r} is not in allowlist for {url!r}")
 
-    # Reject raw IP literals unless explicitly permitted in local loopback test mode.
     try:
         ipaddress.ip_address(host)
     except ValueError:
@@ -169,11 +195,20 @@ def is_ip_allowed(ip_str: str, *, allow_loopback: bool = False) -> bool:
     except ValueError:
         return False
 
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        return is_ip_allowed(str(ip.ipv4_mapped), allow_loopback=allow_loopback)
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return is_ip_allowed(str(ip.ipv4_mapped), allow_loopback=allow_loopback)
+        if ip.sixtofour is not None:
+            return is_ip_allowed(str(ip.sixtofour), allow_loopback=allow_loopback)
+        if ip.teredo is not None:
+            return all(is_ip_allowed(str(addr), allow_loopback=allow_loopback) for addr in ip.teredo)
 
     if allow_loopback and ip.is_loopback:
         return True
+
+    for blocked_net in _EXTRA_BLOCKED_NETWORKS:
+        if ip.version == blocked_net.version and ip in blocked_net:
+            return False
 
     if (
         ip.is_private
@@ -240,6 +275,32 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
+def _read_bounded_with_deadline(
+    resp: http.client.HTTPResponse,
+    conn: http.client.HTTPConnection,
+    max_read_bytes: int,
+    deadline: float,
+) -> tuple[bytes, bool]:
+    if max_read_bytes <= 0:
+        return b"", False
+    chunks: list[bytes] = []
+    total = 0
+    limit = max_read_bytes + 1
+    while total < limit:
+        remaining_time = deadline - time.monotonic()
+        if remaining_time <= 0:
+            raise TimeoutError("total response read deadline exceeded")
+        if conn.sock is not None:
+            conn.sock.settimeout(remaining_time)
+        chunk = resp.read(min(8192, limit - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+    raw = b"".join(chunks)
+    return raw[:max_read_bytes], len(raw) > max_read_bytes
+
+
 def _single_request(
     scheme: str,
     host: str,
@@ -251,18 +312,24 @@ def _single_request(
     timeout = max(0.2, min(30.0, float(config.timeout)))
     ips = _resolve_and_validate_ips(host, port, config)
     last_os_err: Exception | None = None
+    last_transient_resp: tuple[int, str, str | None, bytes, bool] | None = None
 
     for attempt in range(max(0, config.retries) + 1):
         for ip in ips:
             conn: http.client.HTTPConnection | None = None
             try:
+                deadline = time.monotonic() + timeout
                 if scheme == "https":
                     ctx = ssl.create_default_context()
                     conn = _PinnedHTTPSConnection(ip, host, port, timeout=timeout, context=ctx)
                 else:
                     conn = _PinnedHTTPConnection(ip, host, port, timeout=timeout)
 
-                host_header = host if (scheme == "https" and port == 443) or (scheme == "http" and port == 80) else f"{host}:{port}"
+                host_header = (
+                    host
+                    if (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+                    else f"{host}:{port}"
+                )
                 conn.request(
                     "GET",
                     target,
@@ -277,12 +344,11 @@ def _single_request(
                 status = resp.status
                 content_type = resp.getheader("Content-Type") or ""
                 location = resp.getheader("Location")
-                raw = resp.read(max_read_bytes + 1)
-                truncated = len(raw) > max_read_bytes
-                body = raw[:max_read_bytes]
-                if status in (502, 503, 504) and attempt < config.retries:
-                    time.sleep(config.retry_delay)
-                    break
+                effective_limit = 0 if status in REDIRECT_STATUSES else max_read_bytes
+                body, truncated = _read_bounded_with_deadline(resp, conn, effective_limit, deadline)
+                if status in (502, 503, 504):
+                    last_transient_resp = (status, content_type, location, body, truncated)
+                    continue
                 return status, content_type, location, body, truncated
             except (OSError, http.client.HTTPException, ssl.SSLError) as exc:
                 last_os_err = exc
@@ -295,6 +361,8 @@ def _single_request(
         if attempt < config.retries:
             time.sleep(config.retry_delay)
 
+    if last_transient_resp is not None:
+        return last_transient_resp
     raise ProbeError(f"HTTP_ERROR: request to {scheme}://{host}:{port}{target} failed: {last_os_err}")
 
 
@@ -323,7 +391,11 @@ def fetch_url(url: str, config: ProbeConfig, *, max_read_bytes: int | None = Non
                 raise ProbeError(f"REDIRECT_ERROR: HTTP {status} from {current!r} missing Location header")
             if len(hops) > max_hops:
                 raise ProbeError(f"REDIRECT_LIMIT: exceeded {max_hops} redirects starting from {initial!r}")
-            current = strip_fragment(urljoin(current, location.strip()))
+            try:
+                joined = urljoin(current, location.strip())
+            except ValueError as exc:
+                raise ProbeError(f"REDIRECT_ERROR: invalid Location {location!r} ({exc})") from exc
+            current = strip_fragment(joined)
             continue
 
         return FetchResult(
@@ -361,8 +433,67 @@ class _HrefExtractor(HTMLParser):
         self.handle_starttag(tag, attrs)
 
 
-def _strip_html_comments(text: str) -> str:
-    return re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+def _strip_html_comments(text: str) -> tuple[str, bool]:
+    out: list[str] = []
+    pos = 0
+    unclosed = False
+    while True:
+        start = text.find("<!--", pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        body_start = start + 4
+        if text[body_start:].startswith(">"):
+            pos = body_start + 1
+            continue
+        if text[body_start:].startswith("->"):
+            pos = body_start + 2
+            continue
+        end_std = text.find("-->", body_start)
+        end_bang = text.find("--!>", body_start)
+        if end_std == -1 and end_bang == -1:
+            unclosed = True
+            break
+        if end_std != -1 and (end_bang == -1 or end_std < end_bang):
+            pos = end_std + 3
+        else:
+            pos = end_bang + 4
+    return "".join(out), unclosed
+
+
+def _strip_inline_code_spans(line: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] == "`":
+            j = i
+            while j < n and line[j] == "`":
+                j += 1
+            ticks = j - i
+            close_idx = -1
+            k = j
+            while k < n:
+                if line[k] == "`":
+                    m = k
+                    while m < n and line[m] == "`":
+                        m += 1
+                    if m - k == ticks:
+                        close_idx = m
+                        break
+                    k = m
+                else:
+                    k += 1
+            if close_idx != -1:
+                i = close_idx
+                continue
+            out.append(line[i:j])
+            i = j
+        else:
+            out.append(line[i])
+            i += 1
+    return "".join(out)
 
 
 def _extract_markdown_target(raw_target: str) -> str:
@@ -371,6 +502,29 @@ def _extract_markdown_target(raw_target: str) -> str:
         return s[1 : s.find(">")].strip()
     m = re.match(r'^(\S+)\s+(?:"[^"]*"|\'[^\']*\')$', s)
     return m.group(1) if m else s
+
+
+def _classify_external_url(raw: str, *, is_image: bool) -> tuple[str | None, str | None]:
+    """Return (normalized_url_or_None, error_or_None) for a README link or image target."""
+    s = raw.strip()
+    if not s or s.startswith("#"):
+        return None, None
+    low = s.lower()
+    if low.startswith("mailto:"):
+        return None, None
+    if _DISALLOWED_SCHEME_RE.match(s) or s.startswith("//"):
+        return None, f"SSRF_REJECT: disallowed link/image URL {s!r}"
+    if not low.startswith(("http://", "https://")):
+        return None, None
+    try:
+        clean = strip_fragment(s)
+        sp = urlsplit(clean)
+    except (ProbeError, ValueError) as exc:
+        return None, f"SSRF_REJECT: malformed URL {s!r} ({exc})"
+    host = (sp.hostname or "").rstrip(".").lower()
+    if is_image and sp.scheme.lower() == "https" and host in BADGE_ONLY_IMG_HOSTS:
+        return None, None
+    return clean, None
 
 
 def extract_probe_targets(root: Path) -> tuple[tuple[str, str, int], list[str], list[str]]:
@@ -385,10 +539,7 @@ def extract_probe_targets(root: Path) -> tuple[tuple[str, str, int], list[str], 
     catalog_path = root / "profile" / "catalog.json"
     if catalog_path.exists() or catalog_path.is_symlink():
         catalog_text = _read_contained_text(catalog_path, root, "profile/catalog.json")
-        try:
-            catalog: Any = json.loads(catalog_text)
-        except ValueError as exc:
-            raise ProbeError(f"profile/catalog.json: invalid JSON ({exc})") from exc
+        catalog = _load_json_no_dup_keys(catalog_text, "profile/catalog.json")
         if isinstance(catalog, dict) and isinstance(catalog.get("redirects"), dict):
             red = catalog["redirects"]
             if isinstance(red.get("docsLegacyOrigin"), str) and red["docsLegacyOrigin"].strip():
@@ -398,12 +549,16 @@ def extract_probe_targets(root: Path) -> tuple[tuple[str, str, int], list[str], 
             if isinstance(red.get("expectedHttpStatus"), int) and not isinstance(red.get("expectedHttpStatus"), bool):
                 expected_redirect_status = red["expectedHttpStatus"]
 
-    cleaned = _strip_html_comments(readme_text)
+    cleaned, unclosed = _strip_html_comments(readme_text)
+    if unclosed:
+        raise ProbeError("profile/README.md: unclosed HTML comment")
+
     in_fence = False
     fence_char = ""
     fence_len = 0
     raw_links: list[str] = []
     raw_img_srcs: list[str] = []
+    prose_lines: list[str] = []
 
     for line in cleaned.splitlines():
         mf = re.match(r"^\s{0,3}(`{3,}|~{3,})(.*)$", line)
@@ -421,19 +576,28 @@ def extract_probe_targets(root: Path) -> tuple[tuple[str, str, int], list[str], 
         if in_fence:
             continue
 
-        mref = _MD_REF_DEF_RE.match(line)
+        line_no_code = _strip_inline_code_spans(line)
+        prose_lines.append(line_no_code)
+
+        mref = _MD_REF_DEF_RE.match(line_no_code)
         if mref:
             raw_links.append(_extract_markdown_target(mref.group(1)))
-        for lm in _MD_LINK_RE.finditer(line):
-            raw_links.append(_extract_markdown_target(lm.group(1)))
-        for am in _MD_AUTOLINK_RE.finditer(line):
+        for lm in _MD_LINK_OR_IMG_RE.finditer(line_no_code):
+            target = _extract_markdown_target(lm.group(2))
+            if lm.group(1) == "!":
+                raw_img_srcs.append(target)
+            else:
+                raw_links.append(target)
+        for am in _MD_AUTOLINK_RE.finditer(line_no_code):
             raw_links.append(am.group(1).strip())
-        if "<" in line:
-            hp = _HrefExtractor()
-            hp.feed(line)
-            hp.close()
-            raw_links.extend(hp.hrefs)
-            raw_img_srcs.extend(hp.img_srcs)
+
+    full_prose = "\n".join(prose_lines)
+    if "<" in full_prose:
+        hp = _HrefExtractor()
+        hp.feed(full_prose)
+        hp.close()
+        raw_links.extend(hp.hrefs)
+        raw_img_srcs.extend(hp.img_srcs)
 
     svg_urls_set: set[str] = set()
     assets_dir = root / "profile" / "assets"
@@ -445,19 +609,26 @@ def extract_probe_targets(root: Path) -> tuple[tuple[str, str, int], list[str], 
         if p.is_file() and p.suffix.lower() == ".svg":
             svg_urls_set.add(f"{RAW_ASSET_PREFIX}{p.name}")
 
-    for src in raw_img_srcs:
-        clean_src = strip_fragment(src)
-        if clean_src.startswith(RAW_ASSET_PREFIX) and clean_src.lower().endswith(".svg"):
-            svg_urls_set.add(clean_src)
-
     link_urls: list[str] = []
     seen_links: set[str] = set()
-    for candidate in raw_links:
-        low = candidate.lower()
-        if low.startswith("mailto:") or candidate.startswith("#") or not low.startswith(("http://", "https://")):
+
+    for src in raw_img_srcs:
+        clean_src, err = _classify_external_url(src, is_image=True)
+        if err:
+            raise ProbeError(err)
+        if clean_src is None:
             continue
-        clean = strip_fragment(candidate)
-        if clean not in seen_links:
+        if clean_src.startswith(RAW_ASSET_PREFIX) and clean_src.lower().endswith(".svg"):
+            svg_urls_set.add(clean_src)
+        elif clean_src not in seen_links:
+            seen_links.add(clean_src)
+            link_urls.append(clean_src)
+
+    for candidate in raw_links:
+        clean, err = _classify_external_url(candidate, is_image=False)
+        if err:
+            raise ProbeError(err)
+        if clean is not None and clean not in seen_links:
             seen_links.add(clean)
             link_urls.append(clean)
 
@@ -480,7 +651,7 @@ def verify_svg_response(url: str, res: FetchResult) -> list[str]:
         errors.append(f"SVG_EMPTY: {url} returned empty SVG body")
         return errors
     try:
-        text = res.body.decode("utf-8")
+        text = res.body.decode("utf-8").lstrip("\ufeff")
     except UnicodeDecodeError as exc:
         errors.append(f"SVG_UTF8: {url} returned invalid UTF-8 ({exc})")
         return errors
