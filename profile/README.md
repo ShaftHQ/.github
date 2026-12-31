@@ -13,7 +13,7 @@
   <a href="https://docs.automatest.org/"><img src="https://img.shields.io/badge/redirects-HTTP%20301%20Active-00335C?style=flat-square&labelColor=0F172A" alt="Redirects: HTTP 301 Active"></a>
 </p>
 
-<a href="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-light.gif#gh-light-mode-only"><img src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-light.gif#gh-light-mode-only" alt="SHAFT HQ redirect hub demo" width="820" height="461"></a><a href="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-dark.gif#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-dark.gif#gh-dark-mode-only" alt="SHAFT HQ redirect hub demo" width="820" height="461"></a>
+<a href="https://raw.githubusercontent.com/AutomatestHQ/.github/81038a2463cdfbf7af0df011f43d6778f7169019/profile/assets/heroes/shafthq-dot-github/hero-light.gif#gh-light-mode-only"><img src="https://raw.githubusercontent.com/AutomatestHQ/.github/81038a2463cdfbf7af0df011f43d6778f7169019/profile/assets/heroes/shafthq-dot-github/hero-light.gif#gh-light-mode-only" alt="SHAFT HQ redirect hub demo" width="820" height="461"></a><a href="https://raw.githubusercontent.com/AutomatestHQ/.github/81038a2463cdfbf7af0df011f43d6778f7169019/profile/assets/heroes/shafthq-dot-github/hero-dark.gif#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/AutomatestHQ/.github/81038a2463cdfbf7af0df011f43d6778f7169019/profile/assets/heroes/shafthq-dot-github/hero-dark.gif#gh-dark-mode-only" alt="SHAFT HQ redirect hub demo" width="820" height="461"></a>
 
 </div>
 

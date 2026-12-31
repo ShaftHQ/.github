@@ -1229,7 +1229,7 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                 root,
                 "profile/README.md",
                 lambda s: s.replace(
-                    '<a href="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-dark.gif#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-dark.gif#gh-dark-mode-only" alt="SHAFT HQ redirect hub demo" width="820" height="461"></a>',
+                    '<a href="https://raw.githubusercontent.com/AutomatestHQ/.github/81038a2463cdfbf7af0df011f43d6778f7169019/profile/assets/heroes/shafthq-dot-github/hero-dark.gif#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/AutomatestHQ/.github/81038a2463cdfbf7af0df011f43d6778f7169019/profile/assets/heroes/shafthq-dot-github/hero-dark.gif#gh-dark-mode-only" alt="SHAFT HQ redirect hub demo" width="820" height="461"></a>',
                     "",
                 ),
             )
@@ -1352,8 +1352,8 @@ class BrandAssetsHardeningTests(unittest.TestCase):
                 root,
                 "profile/README.md",
                 lambda s: s.replace(
-                    'href="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-light.gif#gh-light-mode-only"',
-                    'href="https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-dark.gif#gh-light-mode-only"',
+                    'href="https://raw.githubusercontent.com/AutomatestHQ/.github/81038a2463cdfbf7af0df011f43d6778f7169019/profile/assets/heroes/shafthq-dot-github/hero-light.gif#gh-light-mode-only"',
+                    'href="https://raw.githubusercontent.com/AutomatestHQ/.github/81038a2463cdfbf7af0df011f43d6778f7169019/profile/assets/heroes/shafthq-dot-github/hero-dark.gif#gh-light-mode-only"',
                     1,
                 ),
             )
@@ -1363,9 +1363,27 @@ class BrandAssetsHardeningTests(unittest.TestCase):
             self._mutate(
                 root,
                 "profile/README.md",
-                lambda s: s + "\n![bad](https://raw.githubusercontent.com/ShaftHQ/.github/main/profile/assets/hero-light.gif)\n",
+                lambda s: s + "\n![bad](https://raw.githubusercontent.com/AutomatestHQ/.github/81038a2463cdfbf7af0df011f43d6778f7169019/profile/assets/heroes/shafthq-dot-github/hero-light.gif)\n",
             )
             self.assertTrue(any("Markdown image syntax" in e for e in mod.check_repo(root)))
+
+        # Immutable central hero URL matcher rejects mutable refs and traversal
+        self.assertEqual(
+            mod._extract_svg_name_from_ref(
+                "https://raw.githubusercontent.com/AutomatestHQ/.github/81038a2463cdfbf7af0df011f43d6778f7169019/profile/assets/heroes/shafthq-dot-github/hero-light.gif#gh-light-mode-only"
+            ),
+            "heroes/shafthq-dot-github/hero-light.gif",
+        )
+        self.assertIsNone(
+            mod._extract_svg_name_from_ref(
+                "https://raw.githubusercontent.com/AutomatestHQ/.github/main/profile/assets/heroes/shafthq-dot-github/hero-light.gif"
+            )
+        )
+        self.assertIsNone(
+            mod._extract_svg_name_from_ref(
+                "https://raw.githubusercontent.com/AutomatestHQ/.github/81038a2463cdfbf7af0df011f43d6778f7169019/profile/assets/heroes/../hero-light.gif"
+            )
+        )
 
         # P2-12 & P2-14: <picture> missing alt, cross-wired media=, conflicting #gh-*-mode-only, unclosed <a>
         with self._temp_repo() as root:
@@ -1381,8 +1399,9 @@ class BrandAssetsHardeningTests(unittest.TestCase):
         with self._temp_repo() as root:
             sub_dir = root / "profile/assets/sub"
             sub_dir.mkdir(parents=True)
-            shutil.copy2(REPO_ROOT / "profile/assets/hero-light.gif", sub_dir / "nested-light.gif")
-            shutil.copy2(REPO_ROOT / "profile/assets/hero-dark.gif", sub_dir / "nested-dark.gif")
+            minimal_gif = b"GIF89a" + (960).to_bytes(2, "little") + (540).to_bytes(2, "little")
+            (sub_dir / "nested-light.gif").write_bytes(minimal_gif)
+            (sub_dir / "nested-dark.gif").write_bytes(minimal_gif)
             self._mutate(
                 root,
                 "profile/README.md",

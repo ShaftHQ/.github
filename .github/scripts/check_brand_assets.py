@@ -184,6 +184,9 @@ _RAW_ASSET_URL_RE = re.compile(
     r"([^\s\"'<>)?#]+)/profile/assets/([A-Za-z0-9._/%-]+)",
     re.I,
 )
+_CENTRAL_HERO_URL_RE = re.compile(
+    r"https://raw\.githubusercontent\.com/AutomatestHQ/\.github/([0-9a-f]{40})/profile/assets/(heroes/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\.(?:gif|png|webp))",
+)
 _LOCAL_ASSET_RE = re.compile(
     r"(?:^|[\s(\"'=,`<])(?:(?:/+|[A-Za-z0-9._+%~-]+/+)(?:[A-Za-z0-9._+%~:-]+/+)*)?(?:profile/)?assets/([A-Za-z0-9._/%-]+)",
     re.I,
@@ -1621,6 +1624,11 @@ def _extract_svg_name_from_ref(ref: str) -> str | None:
         m = _RAW_ASSET_URL_RE.fullmatch(cand)
         if m:
             return _unquote_stable(m.group(2)).split("?", 1)[0].split("#", 1)[0]
+        cm = _CENTRAL_HERO_URL_RE.fullmatch(cand)
+        if cm and cand == raw_orig:
+            rel = cm.group(2)
+            if not any(p in ("", ".", "..") for p in rel.split("/")):
+                return rel
         if _EXT_URL_RE.fullmatch(cand):
             continue
         lm = _LOCAL_ASSET_RE.fullmatch(cand)
