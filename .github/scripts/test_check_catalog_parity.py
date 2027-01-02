@@ -199,6 +199,47 @@ class CatalogParityTests(unittest.TestCase):
             errs = mod.check_repo(root)
             self.assertTrue(any("exclude must not exempt default branch" in e for e in errs), errs)
 
+    def test_enforces_canonical_docs_routes_badge_cap_and_shaft_partition(self) -> None:
+        # 1. Reverting any public Chaos product docsUrl away from canonical docs.automatest.org/<route> fails closed.
+        for pid, bad_url in (
+            ("chaos-vr", "https://github.com/AutomatestHQ/chaos-vr/tree/main/docs/adr"),
+            ("chaos-terminal", "https://docs.automatest.org/"),
+            ("chaos-control", "https://github.com/AutomatestHQ/chaos-control"),
+            ("chaos-cut", "https://github.com/AutomatestHQ/chaos-cut"),
+        ):
+            with self.subTest(pid=pid), self._temp_repo() as root:
+                cat_path = root / "profile" / "catalog.json"
+                data = json.loads(cat_path.read_text(encoding="utf-8"))
+                for p in data["products"]:
+                    if p["id"] == pid:
+                        p["docsUrl"] = bad_url
+                cat_path.write_text(json.dumps(data), encoding="utf-8")
+                errs = mod.check_repo(root)
+                self.assertTrue(any(f"products[{pid}].docsUrl" in e for e in errs), errs)
+                self.assertTrue(any(f"public product '{pid}' must declare a canonical" in e for e in errs), errs)
+
+        # 2. Exceeding 5 badges, non-flat-square style, or SHAFT-forbidden hex (#C4162A / #526378) fails closed.
+        with self._temp_repo() as root:
+            rd = root / "profile" / "README.md"
+            extra = (
+                '\n<img src="https://img.shields.io/badge/a-b-005596?style=flat-square&labelColor=0F172A" alt="a">'
+                '\n<img src="https://img.shields.io/badge/c-d-00335C?style=plastic&labelColor=0F172A" alt="c">\n'
+            )
+            rd.write_text(rd.read_text(encoding="utf-8") + extra, encoding="utf-8")
+            errs = mod.check_repo(root)
+            self.assertTrue(any("at most 5 shields badges" in e for e in errs), errs)
+            self.assertTrue(any("must be ['flat-square']" in e for e in errs), errs)
+
+        for forbidden_hex in ("C4162A", "526378"):
+            with self.subTest(hex=forbidden_hex), self._temp_repo() as root:
+                rd = root / "profile" / "README.md"
+                rd.write_text(
+                    rd.read_text(encoding="utf-8").replace("-005596?", f"-{forbidden_hex}?", 1),
+                    encoding="utf-8",
+                )
+                errs = mod.check_repo(root)
+                self.assertTrue(any("shields badge color" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

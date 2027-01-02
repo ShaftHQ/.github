@@ -41,7 +41,7 @@ CANONICAL_PRODUCTS: dict[str, dict[str, Any]] = {
         "visibility": "public",
         "canonicalRepo": "AutomatestHQ/chaos-terminal",
         "repositoryUrl": "https://github.com/AutomatestHQ/chaos-terminal",
-        "docsUrl": "https://docs.automatest.org/",
+        "docsUrl": "https://docs.automatest.org/chaos/guides/chaosterminal",
         "websiteUrl": "https://www.automatest.org/",
     },
     "chaos-control": {
@@ -49,6 +49,7 @@ CANONICAL_PRODUCTS: dict[str, dict[str, Any]] = {
         "visibility": "public",
         "canonicalRepo": "AutomatestHQ/chaos-control",
         "repositoryUrl": "https://github.com/AutomatestHQ/chaos-control",
+        "docsUrl": "https://docs.automatest.org/chaos/guides/chaos-control-fleet-mesh-and-shared-remote-ui",
         "websiteUrl": "https://www.automatest.org/",
     },
     "chaos-cut": {
@@ -56,6 +57,7 @@ CANONICAL_PRODUCTS: dict[str, dict[str, Any]] = {
         "visibility": "public",
         "canonicalRepo": "AutomatestHQ/chaos-cut",
         "repositoryUrl": "https://github.com/AutomatestHQ/chaos-cut",
+        "docsUrl": "https://docs.automatest.org/chaos/guides/chaoscut",
         "websiteUrl": "https://www.automatest.org/",
     },
     "chaos-vr": {
@@ -63,7 +65,7 @@ CANONICAL_PRODUCTS: dict[str, dict[str, Any]] = {
         "visibility": "public",
         "canonicalRepo": "AutomatestHQ/chaos-vr",
         "repositoryUrl": "https://github.com/AutomatestHQ/chaos-vr",
-        "docsUrl": "https://github.com/AutomatestHQ/chaos-vr/tree/main/docs/adr",
+        "docsUrl": "https://docs.automatest.org/chaos/vr",
         "websiteUrl": "https://www.automatest.org/",
     },
     "chaos-hub": {
@@ -376,6 +378,12 @@ def _check_catalog_schema(catalog: Any, label: str) -> list[str]:
         extra_keys = set(prod.keys()) - (set(expected.keys()) | {"id"})
         if extra_keys:
             errors.append(f"{label}: products[{pid}] has unexpected keys {sorted(extra_keys)}")
+        if prod.get("visibility") == "public":
+            durl = prod.get("docsUrl")
+            if not isinstance(durl, str) or not durl.startswith("https://docs.automatest.org/") or durl == "https://docs.automatest.org/":
+                errors.append(
+                    f"{label}: public product {pid!r} must declare a canonical https://docs.automatest.org/<product> docsUrl, got {durl!r}"
+                )
 
     missing_ids = sorted(set(CANONICAL_PRODUCTS.keys()) - seen_ids)
     for mid in missing_ids:
@@ -452,8 +460,13 @@ def _check_readme_catalog_alignment(catalog: dict[str, Any], readme_text: str, r
                 errors.append(
                     f"profile/README.md: shields badge labelColor {label_colors!r} != catalog {expected_label_hex!r}"
                 )
+            styles = [v.lower() for v in qs.get("style", [])]
+            if styles != ["flat-square"]:
+                errors.append(f"profile/README.md: shields badge style {styles!r} must be ['flat-square']")
     if badge_count == 0:
         errors.append("profile/README.md: no Caliber v2.1 img.shields.io badges found")
+    elif badge_count > 5:
+        errors.append(f"profile/README.md: Caliber v2.1 allows at most 5 shields badges, found {badge_count}")
 
     red = catalog.get("redirects", {})
     if isinstance(red, dict):
